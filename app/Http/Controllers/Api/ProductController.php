@@ -1,0 +1,258 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\HppHistory;
+use App\Models\Product;
+use App\Models\ProductVariant;
+use App\Services\Analytics\SalesAnalyticsService;
+use App\Services\Shopee\ActiveShopResolver;
+use App\Services\Shopee\ShopeeClient;
+use App\Services\Shopee\ShopeeSyncService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class ProductController extends Controller
+{
+    public function __construct(
+        private readonly ActiveShopResolver $shopResolver,
+        private readonly ShopeeClient $shopeeClient,
+        private readonly ShopeeSyncService $syncService,
+        private readonly SalesAnalyticsService $analytics,
+    ) {}
+
+    public function index(Request $request): JsonResponse
+    {
+        $shop = $this->shopResolver->resolve();
+        $range = $this->analytics->resolveDateRange($request, 30, 365);
+        $sort = $request->query('sort') === 'desc' ? 'desc' : 'asc';
+        $search = trim((string) $request->query('search', ''));
+        $statusFilter = strtoupper(trim((string) $request->query('status', 'ALL')));
+
+        $statusCountsRaw = Product::query()
+            ->where('shopee_shop_id', $shop->id)
+            ->selectRaw('status, COUNT(*) as total')
+            ->groupBy('status')
+            ->pluck('total', 'status');
+
+        $products = Product::query()
+            ->with(['variants.hppHistories' => fn ($q) => $q->latest('created_at')->limit(5)])
+            ->where('shopee_shop_id', $shop->id)
+            ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($q) => $q->where('status', $statusFilter))
+            ->when($search !== '', function ($q) use ($search): void {
+                $pattern = '%'.mb_strtolower($search).'%';
+                $q->where(function ($inner) use ($pattern): void {
+                    $inner->whereRaw('LOWER(item_name) LIKE ?', [$pattern])
+                        ->orWhereRaw('LOWER(COALESCE(item_sku, \'\')) LIKE ?', [$pattern])
+                        ->orWhereHas('variants', fn ($v) => $v->whereRaw('LOWER(COALESCE(sku, \'\')) LIKE ?', [$pattern]));
+                });
+            })
+            ->orderBy('item_name')
+            ->get();
+
+        $ranking = collect($this->analytics->productRanking($shop, $range['from'], $range['to'], $sort))
+            ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($c) => $c->filter(fn ($row) => ($row['product_status'] ?? 'NORMAL') === $statusFilter))
+            ->when($search !== '', fn ($c) => $c->filter(fn ($row) => stripos($row['item_name'].' '.$row['sku'].' '.$row['variant_name'], $search) !== false))
+            ->values();
+
+        return response()->json([
+            'products' => $products,
+            'ranking' => $ranking,
+            'status_counts' => [
+                'ALL' => (int) $statusCountsRaw->sum(),
+                'NORMAL' => (int) ($statusCountsRaw['NORMAL'] ?? 0),
+                'UNLIST' => (int) ($statusCountsRaw['UNLIST'] ?? 0),
+                'SOLDOUT' => (int) ($statusCountsRaw['SOLDOUT'] ?? 0),
+            ],
+            'period_days' => $range['days'],
+            'period' => [
+                'from' => $range['from']->toDateString(),
+                'to' => $range['to']->toDateString(),
+                'days' => $range['days'],
+                'is_custom' => $range['is_custom'],
+            ],
+            'sort' => $sort,
+        ]);
+    }
+
+    public function updateHpp(Request $request, ProductVariant $variant): JsonResponse
+    {
+        $validated = $request->validate([
+            'hpp_amount' => ['required', 'numeric', 'min:0'],
+            'packaging_cost' => ['required', 'numeric', 'min:0'],
+            'target_margin_percent' => ['sometimes', 'numeric', 'min:0', 'max:90'],
+            'note' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $this->persistHppFields(
+            $variant,
+            (float) $validated['hpp_amount'],
+            (float) $validated['packaging_cost'],
+            isset($validated['target_margin_percent']) ? (float) $validated['target_margin_percent'] : null,
+            $validated['note'] ?? 'Update HPP dari dashboard',
+            $request->user()?->id,
+        );
+
+        return response()->json([
+            'message' => 'HPP varian berhasil diperbarui.',
+            'variant' => $variant->fresh('hppHistories'),
+        ]);
+    }
+
+    public function updateStock(Request $request, ProductVariant $variant): JsonResponse
+    {
+        $validated = $request->validate([
+            'stock' => ['required', 'integer', 'min:0'],
+        ]);
+
+        $variant->load('product.shopeeShop');
+        $shop = $variant->product->shopeeShop;
+        $pushedToShopee = false;
+
+        if ($shop->status === 'connected') {
+            $this->shopeeClient->updateStock($shop, (int) $variant->product->shopee_item_id, [
+                [
+                    'model_id' => (int) $variant->shopee_model_id,
+                    'seller_stock' => [['stock' => (int) $validated['stock']]],
+                ],
+            ]);
+            $pushedToShopee = true;
+        }
+
+        $variant->update(['stock' => (int) $validated['stock']]);
+
+        return response()->json([
+            'message' => $pushedToShopee
+                ? 'Stok berhasil diperbarui ke Shopee dan database lokal.'
+                : 'Stok lokal diperbarui (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+            'pushed_to_shopee' => $pushedToShopee,
+            'variant' => $variant->fresh(),
+        ]);
+    }
+
+    public function updatePrice(Request $request, ProductVariant $variant): JsonResponse
+    {
+        $validated = $request->validate([
+            'original_price' => ['required', 'numeric', 'min:100'],
+        ]);
+
+        $variant->load('product.shopeeShop');
+
+        $originalPrice = (float) $validated['original_price'];
+        $pushedToShopee = $this->pushOriginalPriceToShopee($variant, $originalPrice);
+
+        $variant->update([
+            'original_price' => $originalPrice,
+            'current_price' => $originalPrice,
+        ]);
+
+        return response()->json([
+            'message' => $pushedToShopee
+                ? 'Harga jual berhasil diperbarui ke Shopee dan database lokal.'
+                : 'Harga lokal diperbarui (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+            'pushed_to_shopee' => $pushedToShopee,
+            'variant' => $variant->fresh(),
+        ]);
+    }
+
+    public function applyCalculatedPricing(Request $request, ProductVariant $variant): JsonResponse
+    {
+        $validated = $request->validate([
+            'original_price' => ['required', 'numeric', 'min:100'],
+            'hpp_amount' => ['required', 'numeric', 'min:0'],
+            'packaging_cost' => ['required', 'numeric', 'min:0'],
+            'target_margin_percent' => ['required', 'numeric', 'min:0', 'max:90'],
+            'note' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $variant->load('product.shopeeShop');
+
+        $originalPrice = (float) $validated['original_price'];
+        $pushedToShopee = $this->pushOriginalPriceToShopee($variant, $originalPrice);
+
+        DB::transaction(function () use ($request, $variant, $validated, $originalPrice): void {
+            $variant->update([
+                'original_price' => $originalPrice,
+                'current_price' => $originalPrice,
+            ]);
+
+            $this->persistHppFields(
+                $variant,
+                (float) $validated['hpp_amount'],
+                (float) $validated['packaging_cost'],
+                (float) $validated['target_margin_percent'],
+                $validated['note'] ?? 'Penyesuaian harga & HPP dari Kalkulator',
+                $request->user()?->id,
+            );
+        });
+
+        return response()->json([
+            'message' => $pushedToShopee
+                ? 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP serta disinkronkan ke Shopee.'
+                : 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP lokal (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+            'pushed_to_shopee' => $pushedToShopee,
+            'variant' => $variant->fresh(['product', 'hppHistories']),
+        ]);
+    }
+
+    public function sync(): JsonResponse
+    {
+        $shop = $this->shopResolver->resolve();
+        $count = $this->syncService->syncProducts($shop);
+
+        return response()->json([
+            'message' => "Sinkronisasi {$count} produk (normal & diarsipkan) dari Shopee berhasil.",
+            'synced_count' => $count,
+        ]);
+    }
+
+    private function pushOriginalPriceToShopee(ProductVariant $variant, float $originalPrice): bool
+    {
+        $shop = $variant->product->shopeeShop;
+        if ($shop->status !== 'connected') {
+            return false;
+        }
+
+        $this->shopeeClient->updatePrice($shop, (int) $variant->product->shopee_item_id, [
+            [
+                'model_id' => (int) $variant->shopee_model_id,
+                'original_price' => $originalPrice,
+            ],
+        ]);
+
+        return true;
+    }
+
+    private function persistHppFields(
+        ProductVariant $variant,
+        float $hppAmount,
+        float $packagingCost,
+        ?float $targetMarginPercent,
+        string $note,
+        ?int $userId,
+    ): void {
+        $oldHpp = (float) $variant->hpp_amount;
+        $oldPack = (float) $variant->packaging_cost;
+
+        $variant->update([
+            'hpp_amount' => $hppAmount,
+            'packaging_cost' => $packagingCost,
+            'target_margin_percent' => $targetMarginPercent ?? $variant->target_margin_percent,
+        ]);
+
+        if ($oldHpp !== $hppAmount || $oldPack !== $packagingCost) {
+            HppHistory::query()->create([
+                'product_variant_id' => $variant->id,
+                'old_hpp' => $oldHpp,
+                'new_hpp' => $hppAmount,
+                'old_packaging_cost' => $oldPack,
+                'new_packaging_cost' => $packagingCost,
+                'note' => $note,
+                'changed_by' => $userId,
+                'created_at' => now(),
+            ]);
+        }
+    }
+}
