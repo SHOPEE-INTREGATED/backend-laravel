@@ -198,6 +198,17 @@ class ShopeeClient
         ], $shippingPayload));
     }
 
+    public function getTrackingNumber(ShopeeShop $shop, string $orderSn): ?string
+    {
+        $res = $this->requestShop('GET', $shop, '/api/v2/logistics/get_tracking_number', [
+            'order_sn' => $orderSn,
+        ]);
+
+        $tracking = trim((string) ($res['tracking_number'] ?? $res['first_mile_tracking_number'] ?? ''));
+
+        return $tracking !== '' ? $tracking : null;
+    }
+
     public function createShippingDocument(ShopeeShop $shop, array $orderList): array
     {
         return $this->requestShop('POST', $shop, '/api/v2/logistics/create_shipping_document', [], [

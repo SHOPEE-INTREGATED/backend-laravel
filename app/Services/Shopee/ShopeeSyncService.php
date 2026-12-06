@@ -159,20 +159,26 @@ class ShopeeSyncService
         return DB::transaction(function () use ($shop, $orderData): Order {
             $orderSn = (string) $orderData['order_sn'];
             $status = (string) ($orderData['order_status'] ?? 'UNPAID');
+            $existingOrder = Order::query()->where('shopee_order_sn', $orderSn)->first();
+            $trackingNo = trim((string) ($orderData['tracking_no'] ?? ''));
 
             $order = Order::query()->updateOrCreate(
                 ['shopee_order_sn' => $orderSn],
                 [
                     'shopee_shop_id' => $shop->id,
                     'order_status' => $status,
+                    'internal_fulfillment_status' => $this->resolveSyncedInternalStatus(
+                        $existingOrder?->internal_fulfillment_status,
+                        $status,
+                    ),
                     'buyer_username' => $orderData['buyer_username'] ?? null,
                     'recipient_name' => $orderData['recipient_address']['name'] ?? null,
                     'shipping_carrier' => $orderData['shipping_carrier'] ?? null,
-                    'tracking_number' => $orderData['tracking_no'] ?? null,
+                    'tracking_number' => $trackingNo !== '' ? $trackingNo : $existingOrder?->tracking_number,
                     'total_amount' => (float) ($orderData['total_amount'] ?? 0),
                     'order_created_at' => isset($orderData['create_time']) ? Carbon::createFromTimestamp((int) $orderData['create_time']) : now(),
                     'order_paid_at' => ! empty($orderData['pay_time']) ? Carbon::createFromTimestamp((int) $orderData['pay_time']) : null,
-                    'completed_at' => $status === 'COMPLETED' ? now() : null,
+                    'completed_at' => $status === 'COMPLETED' ? ($existingOrder?->completed_at ?? now()) : null,
                     'raw_payload' => $orderData,
                 ]
             );
@@ -226,6 +232,21 @@ class ShopeeSyncService
 
             return $order->fresh(['items', 'financial']);
         });
+    }
+
+    /**
+     * Keep local warehouse fulfillment status in sync when Shopee reports handoff, completion, or cancellation.
+     */
+    private function resolveSyncedInternalStatus(?string $currentInternalStatus, string $shopeeStatus): string
+    {
+        return match (strtoupper($shopeeStatus)) {
+            'CANCELLED' => 'CANCELLED',
+            'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED' => 'HANDED_OVER',
+            'PROCESSED' => in_array($currentInternalStatus, ['LABEL_PRINTED', 'PACKED', 'HANDED_OVER'], true)
+                ? (string) $currentInternalStatus
+                : 'PACKED',
+            default => $currentInternalStatus ?: 'UNPROCESSED',
+        };
     }
 
     public function syncEscrowForOrder(ShopeeShop $shop, Order $order): ?OrderFinancial

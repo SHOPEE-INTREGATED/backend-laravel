@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Jobs\ProcessShopeeWebhookJob;
 use App\Models\FeeDriftAlert;
+use App\Models\Order;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\ShopeeShop;
@@ -670,5 +671,277 @@ class ShopeeDashboardApiTest extends TestCase
             ->assertJsonPath('variant.stock', 30);
 
         $this->assertSame(30, (int) $variant->fresh()->stock);
+    }
+
+    public function test_orders_status_counts_demo_sync_error_and_shipping_label_pdf(): void
+    {
+        $user = User::query()->firstOrFail();
+        $demoShop = ShopeeShop::query()->where('status', 'demo')->firstOrFail();
+
+        $totalShopOrders = Order::query()->where('shopee_shop_id', $demoShop->id)->count();
+        $readyCount = Order::query()->where('shopee_shop_id', $demoShop->id)->where('order_status', 'READY_TO_SHIP')->count();
+
+        $this->actingAs($user)
+            ->getJson('/api/orders?order_status=READY_TO_SHIP')
+            ->assertOk()
+            ->assertJsonPath('orders.total', $readyCount)
+            ->assertJsonPath('status_counts.ALL', $totalShopOrders)
+            ->assertJsonPath('status_counts.READY_TO_SHIP', $readyCount)
+            ->assertJsonStructure([
+                'status_counts' => ['ALL', 'READY_TO_SHIP', 'PROCESSED', 'SHIPPED', 'COMPLETED', 'CANCELLED'],
+            ]);
+
+        // Demo order sync surfaces HTTP 422 cleanly instead of 500
+        $demoSync = $this->actingAs($user)
+            ->postJson('/api/orders/sync', ['days' => 15])
+            ->assertStatus(422);
+        $this->assertStringContainsString('mode demo', (string) $demoSync->json('message'));
+
+        // Cancelled order has no shipping label
+        $cancelledOrder = Order::query()->where('shopee_shop_id', $demoShop->id)->where('order_status', 'CANCELLED')->first();
+        if (! $cancelledOrder) {
+            $cancelledOrder = Order::query()->create([
+                'shopee_shop_id' => $demoShop->id,
+                'shopee_order_sn' => '261206CANCEL01',
+                'order_status' => 'CANCELLED',
+                'internal_fulfillment_status' => 'CANCELLED',
+                'total_amount' => 15000,
+                'order_created_at' => now(),
+            ]);
+        }
+        $this->actingAs($user)
+            ->getJson("/api/orders/{$cancelledOrder->id}/shipping-label")
+            ->assertStatus(422);
+
+        // Printable demo order returns valid PDF and promotes UNPROCESSED -> LABEL_PRINTED
+        $readyOrder = Order::query()
+            ->where('shopee_shop_id', $demoShop->id)
+            ->where('order_status', 'READY_TO_SHIP')
+            ->firstOrFail();
+        $readyOrder->update(['internal_fulfillment_status' => 'UNPROCESSED']);
+
+        $labelRes = $this->actingAs($user)
+            ->get("/api/orders/{$readyOrder->id}/shipping-label")
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
+
+        $pdfBody = $labelRes->getContent();
+        $this->assertStringStartsWith('%PDF-1.4', $pdfBody);
+        $this->assertStringContainsString('%%EOF', $pdfBody);
+        $this->assertStringContainsString($readyOrder->shopee_order_sn, $pdfBody);
+        $this->assertSame('LABEL_PRINTED', $readyOrder->fresh()->internal_fulfillment_status);
+
+        // Re-printing an already PACKED order does not downgrade internal status
+        $readyOrder->update(['internal_fulfillment_status' => 'PACKED']);
+        $this->actingAs($user)->get("/api/orders/{$readyOrder->id}/shipping-label")->assertOk();
+        $this->assertSame('PACKED', $readyOrder->fresh()->internal_fulfillment_status);
+
+        // Connected Shopee shop polls shipping document status and streams Shopee PDF
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        $connectedShop = ShopeeShop::query()->create([
+            'shop_id' => 667788,
+            'shop_name' => 'Gesi Fresh Live Label',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'live_access_tok',
+            'refresh_token' => 'live_refresh_tok',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        $liveOrder = Order::query()->create([
+            'shopee_shop_id' => $connectedShop->id,
+            'shopee_order_sn' => '261206LIVEAWB1',
+            'order_status' => 'PROCESSED',
+            'internal_fulfillment_status' => 'PACKED',
+            'shipping_carrier' => 'Shopee Express Instant',
+            'tracking_number' => 'SPXID001122',
+            'total_amount' => 50000,
+            'order_created_at' => now(),
+        ]);
+
+        Http::fake([
+            '*/api/v2/logistics/create_shipping_document*' => Http::response(['response' => ['result_list' => []]]),
+            '*/api/v2/logistics/get_shipping_document_result*' => Http::sequence()
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'PROCESSING']]]])
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'READY']]]]),
+            '*/api/v2/logistics/download_shipping_document*' => Http::response('%PDF-1.4 LIVE SHOPEE AWB BYTES %%EOF', 200, ['Content-Type' => 'application/pdf']),
+        ]);
+
+        $livePdfRes = $this->actingAs($user)
+            ->get("/api/orders/{$liveOrder->id}/shipping-label")
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
+        $this->assertSame('%PDF-1.4 LIVE SHOPEE AWB BYTES %%EOF', $livePdfRes->getContent());
+        $this->assertSame('PACKED', $liveOrder->fresh()->internal_fulfillment_status);
+    }
+
+    public function test_connected_ship_handles_pickup_dropoff_tracking_and_syncs_internal_handed_over(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        $connectedShop = ShopeeShop::query()->create([
+            'shop_id' => 445566,
+            'shop_name' => 'Gesi Fresh Live Logistics',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'live_access_tok',
+            'refresh_token' => 'live_refresh_tok',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        $pickupOrder = Order::query()->create([
+            'shopee_shop_id' => $connectedShop->id,
+            'shopee_order_sn' => '261206PICKUP1',
+            'order_status' => 'READY_TO_SHIP',
+            'internal_fulfillment_status' => 'UNPROCESSED',
+            'shipping_carrier' => 'Shopee Express Instant',
+            'total_amount' => 45000,
+            'order_created_at' => now(),
+        ]);
+
+        $dropoffOrder = Order::query()->create([
+            'shopee_shop_id' => $connectedShop->id,
+            'shopee_order_sn' => '261206DROPOFF1',
+            'order_status' => 'READY_TO_SHIP',
+            'internal_fulfillment_status' => 'UNPROCESSED',
+            'shipping_carrier' => 'JNE Reguler',
+            'total_amount' => 60000,
+            'order_created_at' => now(),
+        ]);
+
+        Http::fake([
+            '*/api/v2/logistics/get_shipping_parameter*' => function (HttpClientRequest $req) {
+                if (str_contains($req->url(), '261206PICKUP1')) {
+                    return Http::response([
+                        'response' => [
+                            'info_needed' => ['pickup' => ['address_id', 'pickup_time_id']],
+                            'pickup' => [
+                                'address_list' => [
+                                    ['address_id' => 111, 'address_flag' => ['other']],
+                                    [
+                                        'address_id' => 222,
+                                        'address_flag' => ['pickup_address', 'default_address'],
+                                        'time_slot_list' => [['pickup_time_id' => 'SLOT-PAGI-01']],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ]);
+                }
+
+                return Http::response([
+                    'response' => [
+                        'info_needed' => ['dropoff' => ['branch_id', 'sender_real_name']],
+                        'dropoff' => [
+                            'branch_list' => [['branch_id' => 9876]],
+                        ],
+                    ],
+                ]);
+            },
+            '*/api/v2/logistics/ship_order*' => Http::response(['response' => []]),
+            '*/api/v2/logistics/get_tracking_number*' => function (HttpClientRequest $req) {
+                if (str_contains($req->url(), '261206PICKUP1')) {
+                    return Http::response(['response' => ['tracking_number' => 'SPXID-PICKUP-999']]);
+                }
+
+                return Http::response(['response' => ['tracking_number' => '']]);
+            },
+            '*/api/v2/order/get_order_detail*' => function (HttpClientRequest $req) {
+                if (str_contains($req->url(), '261206DROPOFF1')) {
+                    return Http::response([
+                        'response' => [
+                            'order_list' => [[
+                                'order_sn' => '261206DROPOFF1',
+                                'order_status' => 'SHIPPED',
+                                'shipping_carrier' => 'JNE Reguler',
+                                'tracking_no' => 'JNE-AWB-777',
+                                'total_amount' => 60000,
+                                'item_list' => [],
+                            ]],
+                        ],
+                    ]);
+                }
+
+                return Http::response(['response' => ['order_list' => []]]);
+            },
+        ]);
+
+        $this->actingAs($user)
+            ->postJson("/api/orders/{$pickupOrder->id}/ship")
+            ->assertOk()
+            ->assertJsonPath('order.order_status', 'PROCESSED')
+            ->assertJsonPath('order.internal_fulfillment_status', 'PACKED')
+            ->assertJsonPath('order.tracking_number', 'SPXID-PICKUP-999');
+
+        $this->actingAs($user)
+            ->postJson("/api/orders/{$dropoffOrder->id}/ship")
+            ->assertOk()
+            ->assertJsonPath('order.order_status', 'PROCESSED')
+            ->assertJsonPath('order.tracking_number', 'JNE-AWB-777');
+
+        Http::assertSent(function (HttpClientRequest $req): bool {
+            if (! str_contains($req->url(), '/api/v2/logistics/ship_order')) {
+                return false;
+            }
+            $data = $req->data();
+            if (($data['order_sn'] ?? null) === '261206PICKUP1') {
+                return ($data['pickup']['address_id'] ?? null) === 222
+                    && ($data['pickup']['pickup_time_id'] ?? null) === 'SLOT-PAGI-01';
+            }
+            if (($data['order_sn'] ?? null) === '261206DROPOFF1') {
+                return ($data['dropoff']['branch_id'] ?? null) === 9876
+                    && ($data['dropoff']['sender_real_name'] ?? null) === 'Gesi Fresh Live Logistics';
+            }
+
+            return false;
+        });
+
+        // When Shopee updates order_status to PROCESSED from Seller Centre, UNPROCESSED becomes PACKED
+        $syncService = app(\App\Services\Shopee\ShopeeSyncService::class);
+        $externalProcessed = $syncService->upsertOrderFromDetail($connectedShop, [
+            'order_sn' => '261206EXTPROC1',
+            'order_status' => 'PROCESSED',
+            'shipping_carrier' => 'SiCepat Reguler',
+            'tracking_no' => 'SCP001122',
+            'total_amount' => 38000,
+            'item_list' => [],
+        ]);
+        $this->assertSame('PACKED', $externalProcessed->internal_fulfillment_status);
+
+        // When Shopee updates order_status to SHIPPED, local internal_fulfillment_status automatically becomes HANDED_OVER
+        $updated = $syncService->upsertOrderFromDetail($connectedShop, [
+            'order_sn' => '261206PICKUP1',
+            'order_status' => 'SHIPPED',
+            'shipping_carrier' => 'Shopee Express Instant',
+            'tracking_no' => '',
+            'total_amount' => 45000,
+            'item_list' => [],
+        ]);
+
+        $this->assertSame('SHIPPED', $updated->order_status);
+        $this->assertSame('HANDED_OVER', $updated->internal_fulfillment_status);
+        $this->assertSame('SPXID-PICKUP-999', $updated->tracking_number);
+
+        // Cancelled status from Shopee automatically updates internal_fulfillment_status to CANCELLED
+        $cancelled = $syncService->upsertOrderFromDetail($connectedShop, [
+            'order_sn' => '261206DROPOFF1',
+            'order_status' => 'CANCELLED',
+            'total_amount' => 60000,
+            'item_list' => [],
+        ]);
+        $this->assertSame('CANCELLED', $cancelled->internal_fulfillment_status);
     }
 }
