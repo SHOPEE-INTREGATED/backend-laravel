@@ -76,4 +76,10 @@ class ProductVariant extends Model
     {
         return round((float) $this->hpp_amount + (float) $this->packaging_cost, 2);
     }
+
+    /** Compute capital tied up in stock based on base HPP cost per unit. */
+    public function trappedCapital(): float
+    {
+        return round((float) $this->stock * (float) $this->hpp_amount, 2);
+    }
 }

@@ -141,7 +141,12 @@ class ShopeeDashboardApiTest extends TestCase
         $this->actingAs($user)
             ->getJson('/api/products?sort=asc&days=30')
             ->assertOk()
-            ->assertJsonStructure(['products', 'ranking', 'status_counts']);
+            ->assertJsonStructure([
+                'products',
+                'ranking',
+                'items' => ['data', 'current_page', 'last_page', 'per_page', 'total'],
+                'status_counts',
+            ]);
 
         $this->actingAs($user)
             ->postJson('/api/pricing-calculator/calculate', [
@@ -478,5 +483,192 @@ class ShopeeDashboardApiTest extends TestCase
             ->assertOk()
             ->assertJsonPath('pushed_to_shopee', true)
             ->assertJsonPath('variant.original_price', 31500);
+    }
+
+    public function test_products_and_pricing_calculator_tables_paginate_10_per_page_with_separated_hpp_data(): void
+    {
+        $user = User::query()->firstOrFail();
+        $shop = ShopeeShop::query()->firstOrFail();
+
+        for ($i = 1; $i <= 12; $i++) {
+            $product = Product::query()->create([
+                'shopee_shop_id' => $shop->id,
+                'shopee_item_id' => 90000 + $i,
+                'item_name' => sprintf('Produk Uji Paginasi %02d', $i),
+                'item_sku' => sprintf('GF-PAGE-%02d', $i),
+                'status' => $i === 12 ? 'UNLIST' : 'NORMAL',
+                'has_model' => false,
+                'total_sold_shopee' => $i,
+            ]);
+
+            ProductVariant::query()->create([
+                'product_id' => $product->id,
+                'shopee_model_id' => 0,
+                'sku' => sprintf('GF-PAGE-%02d', $i),
+                'variant_name' => 'Standar',
+                'original_price' => 30000 + ($i * 1000),
+                'current_price' => 29000 + ($i * 1000),
+                'stock' => 4 + $i,
+                'hpp_amount' => 15000 + ($i * 500),
+                'packaging_cost' => 1200,
+                'target_margin_percent' => 18,
+            ]);
+        }
+
+        $totalVariants = ProductVariant::query()
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
+            ->count();
+
+        $productsPage1 = $this->actingAs($user)
+            ->getJson('/api/products?page=1&per_page=10')
+            ->assertOk()
+            ->assertJsonPath('items.current_page', 1)
+            ->assertJsonPath('items.per_page', 10)
+            ->assertJsonPath('items.total', $totalVariants)
+            ->assertJsonCount(10, 'items.data');
+
+        $this->assertArrayHasKey('revenue_period', $productsPage1->json('items.data.0'));
+        $this->assertArrayHasKey('original_price', $productsPage1->json('items.data.0'));
+
+        $this->actingAs($user)
+            ->getJson('/api/products?page=2&per_page=10')
+            ->assertOk()
+            ->assertJsonPath('items.current_page', 2)
+            ->assertJsonCount(min(10, $totalVariants - 10), 'items.data');
+
+        $calcPage1 = $this->actingAs($user)
+            ->getJson('/api/pricing-calculator?page=1&per_page=10')
+            ->assertOk()
+            ->assertJsonCount($totalVariants, 'variants')
+            ->assertJsonPath('hpp_table.current_page', 1)
+            ->assertJsonPath('hpp_table.per_page', 10)
+            ->assertJsonPath('hpp_table.total', $totalVariants)
+            ->assertJsonCount(10, 'hpp_table.data');
+
+        $firstHppRow = $calcPage1->json('hpp_table.data.0');
+        $this->assertEqualsWithDelta(
+            round($firstHppRow['stock'] * $firstHppRow['hpp_amount'], 2),
+            $firstHppRow['trapped_capital'],
+            0.01
+        );
+        $this->assertEqualsWithDelta(
+            round($firstHppRow['hpp_amount'] + $firstHppRow['packaging_cost'], 2),
+            $firstHppRow['unit_hpp'],
+            0.01
+        );
+
+        $this->actingAs($user)
+            ->getJson('/api/pricing-calculator?search=Produk%20Uji%20Paginasi&status=UNLIST&page=1&per_page=10')
+            ->assertOk()
+            ->assertJsonPath('hpp_table.total', 1)
+            ->assertJsonCount(1, 'hpp_table.data')
+            ->assertJsonPath('hpp_table.data.0.sku', 'GF-PAGE-12');
+    }
+
+    public function test_connected_shopee_failure_list_rejects_price_and_stock_updates_without_local_mutation(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        $connectedShop = ShopeeShop::query()->create([
+            'shop_id' => 778899,
+            'shop_name' => 'Gesi Fresh Live Reject Test',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'live_access_tok',
+            'refresh_token' => 'live_refresh_tok',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        $product = Product::query()->create([
+            'shopee_shop_id' => $connectedShop->id,
+            'shopee_item_id' => 8801,
+            'item_name' => 'Kiwi Zespri Promo',
+            'item_sku' => 'GF-KIWI-01',
+            'status' => 'NORMAL',
+            'has_model' => false,
+            'total_sold_shopee' => 10,
+        ]);
+
+        $variant = ProductVariant::query()->create([
+            'product_id' => $product->id,
+            'shopee_model_id' => 0,
+            'sku' => 'GF-KIWI-01',
+            'variant_name' => 'Standar',
+            'original_price' => 45000,
+            'current_price' => 42000,
+            'stock' => 25,
+            'hpp_amount' => 25000,
+            'packaging_cost' => 1500,
+            'target_margin_percent' => 15,
+        ]);
+
+        Http::fake([
+            '*/api/v2/product/update_price*' => Http::response([
+                'error' => '',
+                'message' => '',
+                'response' => [
+                    'failure_list' => [
+                        ['model_id' => 0, 'failed_reason' => 'Item is in promotion'],
+                    ],
+                ],
+            ]),
+            '*/api/v2/product/update_stock*' => Http::sequence()
+                ->push([
+                    'error' => '',
+                    'message' => '',
+                    'response' => [
+                        'failure_list' => [
+                            ['model_id' => 0, 'failed_reason' => 'Stock below reserved count'],
+                        ],
+                    ],
+                ])
+                ->push([
+                    'error' => '',
+                    'message' => '',
+                    'response' => [
+                        'failure_list' => [],
+                    ],
+                ]),
+        ]);
+
+        $priceReject = $this->actingAs($user)
+            ->patchJson("/api/variants/{$variant->id}/price", ['original_price' => 49000])
+            ->assertStatus(422);
+        $this->assertStringContainsString('Item is in promotion', (string) $priceReject->json('message'));
+
+        $pricingReject = $this->actingAs($user)
+            ->patchJson("/api/variants/{$variant->id}/pricing", [
+                'original_price' => 49000,
+                'hpp_amount' => 28000,
+                'packaging_cost' => 2000,
+                'target_margin_percent' => 20,
+            ])
+            ->assertStatus(422);
+        $this->assertStringContainsString('Item is in promotion', (string) $pricingReject->json('message'));
+
+        $stockReject = $this->actingAs($user)
+            ->patchJson("/api/variants/{$variant->id}/stock", ['stock' => 30])
+            ->assertStatus(422);
+        $this->assertStringContainsString('Stock below reserved count', (string) $stockReject->json('message'));
+
+        $variant->refresh();
+        $this->assertSame(45000.0, (float) $variant->original_price);
+        $this->assertSame(25000.0, (float) $variant->hpp_amount);
+        $this->assertSame(25, (int) $variant->stock);
+
+        $this->actingAs($user)
+            ->patchJson("/api/variants/{$variant->id}/stock", ['stock' => 30])
+            ->assertOk()
+            ->assertJsonPath('pushed_to_shopee', true)
+            ->assertJsonPath('variant.stock', 30);
+
+        $this->assertSame(30, (int) $variant->fresh()->stock);
     }
 }

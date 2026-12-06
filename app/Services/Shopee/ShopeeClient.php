@@ -166,18 +166,22 @@ class ShopeeClient
 
     public function updateStock(ShopeeShop $shop, int $itemId, array $stockList): array
     {
-        return $this->requestShop('POST', $shop, '/api/v2/product/update_stock', [], [
+        $result = $this->requestShop('POST', $shop, '/api/v2/product/update_stock', [], [
             'item_id' => $itemId,
             'stock_list' => $stockList,
         ]);
+
+        return $this->assertNoFailureList($result, 'stok');
     }
 
     public function updatePrice(ShopeeShop $shop, int $itemId, array $priceList): array
     {
-        return $this->requestShop('POST', $shop, '/api/v2/product/update_price', [], [
+        $result = $this->requestShop('POST', $shop, '/api/v2/product/update_price', [], [
             'item_id' => $itemId,
             'price_list' => $priceList,
         ]);
+
+        return $this->assertNoFailureList($result, 'harga');
     }
 
     public function getShippingParameter(ShopeeShop $shop, string $orderSn): array
@@ -305,6 +309,32 @@ class ShopeeClient
         }
 
         return $json['response'] ?? $json ?? [];
+    }
+
+    private function assertNoFailureList(array $result, string $actionLabel): array
+    {
+        $failures = $result['failure_list'] ?? null;
+        if (! is_array($failures) || $failures === []) {
+            return $result;
+        }
+
+        $reasons = collect($failures)
+            ->map(function ($item): string {
+                if (! is_array($item)) {
+                    return (string) $item;
+                }
+
+                $reason = trim((string) ($item['failed_reason'] ?? $item['fail_message'] ?? $item['failed_message'] ?? 'Ditolak Shopee'));
+                $modelId = $item['model_id'] ?? null;
+
+                return $modelId !== null ? "Model {$modelId}: {$reason}" : $reason;
+            })
+            ->filter()
+            ->implode('; ');
+
+        throw new RuntimeException(
+            "Shopee menolak pembaruan {$actionLabel}: ".($reasons !== '' ? $reasons : 'item masuk dalam failure_list Shopee.')
+        );
     }
 
     private function assertConfigured(): void

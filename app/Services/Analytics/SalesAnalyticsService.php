@@ -163,7 +163,7 @@ class SalesAnalyticsService
             $revenue = round((float) ($stat->revenue ?? 0), 2);
             $hppCost = round((float) ($stat->hpp_cost ?? 0), 2);
             $estimatedMargin = $revenue > 0 ? round((($revenue * 0.86 - $hppCost) / $revenue) * 100, 2) : 0.0;
-            $trappedCapital = round((float) $variant->stock * (float) $variant->hpp_amount, 2);
+            $trappedCapital = $variant->trappedCapital();
 
             return [
                 'variant_id' => $variant->id,
@@ -172,8 +172,12 @@ class SalesAnalyticsService
                 'sku' => $variant->sku,
                 'item_name' => $variant->product->item_name,
                 'variant_name' => $variant->variant_name,
+                'original_price' => (float) $variant->original_price,
                 'current_price' => (float) $variant->current_price,
+                'hpp_amount' => (float) $variant->hpp_amount,
+                'packaging_cost' => (float) $variant->packaging_cost,
                 'unit_hpp' => $variant->totalUnitHpp(),
+                'target_margin_percent' => (float) $variant->target_margin_percent,
                 'stock' => (int) $variant->stock,
                 'trapped_capital' => $trappedCapital,
                 'qty_sold_period' => $qtySold,

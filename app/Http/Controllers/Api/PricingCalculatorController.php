@@ -7,6 +7,7 @@ use App\Models\ProductVariant;
 use App\Models\ShopFeeConfig;
 use App\Services\Analytics\PricingRecommenderService;
 use App\Services\Shopee\ActiveShopResolver;
+use App\Support\CollectionPaginator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use InvalidArgumentException;
@@ -18,9 +19,48 @@ class PricingCalculatorController extends Controller
         private readonly PricingRecommenderService $recommender,
     ) {}
 
-    public function index(): JsonResponse
+    public function index(Request $request): JsonResponse
     {
         $shop = $this->shopResolver->resolve();
+        $search = trim((string) $request->query('search', ''));
+        $statusFilter = strtoupper(trim((string) $request->query('status', 'ALL')));
+        $perPage = (int) $request->query('per_page', 10);
+        $page = (int) $request->query('page', 1);
+
+        $allVariants = ProductVariant::query()
+            ->with('product:id,item_name,shopee_shop_id,status')
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
+            ->orderBy('sku')
+            ->get();
+
+        $statusCountsRaw = $allVariants
+            ->groupBy(fn (ProductVariant $v) => (string) ($v->product?->status ?? 'NORMAL'))
+            ->map->count();
+
+        $filteredHppRows = $allVariants
+            ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($c) => $c->filter(fn (ProductVariant $v) => ($v->product?->status ?? 'NORMAL') === $statusFilter))
+            ->when($search !== '', fn ($c) => $c->filter(fn (ProductVariant $v) => stripos(($v->product?->item_name ?? '').' '.$v->sku.' '.$v->variant_name, $search) !== false))
+            ->map(fn (ProductVariant $v) => [
+                'id' => $v->id,
+                'product_id' => $v->product_id,
+                'sku' => $v->sku,
+                'variant_name' => $v->variant_name,
+                'original_price' => (float) $v->original_price,
+                'current_price' => (float) $v->current_price,
+                'stock' => (int) $v->stock,
+                'hpp_amount' => (float) $v->hpp_amount,
+                'packaging_cost' => (float) $v->packaging_cost,
+                'unit_hpp' => $v->totalUnitHpp(),
+                'trapped_capital' => $v->trappedCapital(),
+                'target_margin_percent' => (float) $v->target_margin_percent,
+                'shopee_fee_schema' => $v->shopee_fee_schema,
+                'product' => $v->product ? [
+                    'id' => $v->product->id,
+                    'item_name' => $v->product->item_name,
+                    'status' => $v->product->status,
+                ] : null,
+            ])
+            ->values();
 
         return response()->json([
             'fee_configs' => ShopFeeConfig::query()
@@ -28,11 +68,14 @@ class PricingCalculatorController extends Controller
                 ->where('is_active', true)
                 ->orderByDesc('is_default')
                 ->get(),
-            'variants' => ProductVariant::query()
-                ->with('product:id,item_name,shopee_shop_id,status')
-                ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
-                ->orderBy('sku')
-                ->get(),
+            'variants' => $allVariants,
+            'hpp_table' => CollectionPaginator::paginate($filteredHppRows, $perPage, $page),
+            'status_counts' => [
+                'ALL' => $allVariants->count(),
+                'NORMAL' => (int) ($statusCountsRaw['NORMAL'] ?? 0),
+                'UNLIST' => (int) ($statusCountsRaw['UNLIST'] ?? 0),
+                'SOLDOUT' => (int) ($statusCountsRaw['SOLDOUT'] ?? 0),
+            ],
         ]);
     }
 

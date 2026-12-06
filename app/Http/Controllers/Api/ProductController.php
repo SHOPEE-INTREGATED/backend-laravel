@@ -11,9 +11,12 @@ use App\Services\Analytics\SalesAnalyticsService;
 use App\Services\Shopee\ActiveShopResolver;
 use App\Services\Shopee\ShopeeClient;
 use App\Services\Shopee\ShopeeSyncService;
+use App\Support\CollectionPaginator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class ProductController extends Controller
 {
@@ -58,9 +61,13 @@ class ProductController extends Controller
             ->when($search !== '', fn ($c) => $c->filter(fn ($row) => stripos($row['item_name'].' '.$row['sku'].' '.$row['variant_name'], $search) !== false))
             ->values();
 
+        $perPage = (int) $request->query('per_page', 10);
+        $page = (int) $request->query('page', 1);
+
         return response()->json([
             'products' => $products,
             'ranking' => $ranking,
+            'items' => CollectionPaginator::paginate($ranking, $perPage, $page),
             'status_counts' => [
                 'ALL' => (int) $statusCountsRaw->sum(),
                 'NORMAL' => (int) ($statusCountsRaw['NORMAL'] ?? 0),
@@ -109,20 +116,19 @@ class ProductController extends Controller
         ]);
 
         $variant->load('product.shopeeShop');
-        $shop = $variant->product->shopeeShop;
-        $pushedToShopee = false;
+        $newStock = (int) $validated['stock'];
 
-        if ($shop->status === 'connected') {
-            $this->shopeeClient->updateStock($shop, (int) $variant->product->shopee_item_id, [
+        $pushedToShopee = $this->pushShopeeVariantMutation(
+            $variant,
+            fn ($shop) => $this->shopeeClient->updateStock($shop, (int) $variant->product->shopee_item_id, [
                 [
                     'model_id' => (int) $variant->shopee_model_id,
-                    'seller_stock' => [['stock' => (int) $validated['stock']]],
+                    'seller_stock' => [['stock' => $newStock]],
                 ],
-            ]);
-            $pushedToShopee = true;
-        }
+            ]),
+        );
 
-        $variant->update(['stock' => (int) $validated['stock']]);
+        $variant->update(['stock' => $newStock]);
 
         return response()->json([
             'message' => $pushedToShopee
@@ -226,17 +232,30 @@ class ProductController extends Controller
 
     private function pushOriginalPriceToShopee(ProductVariant $variant, float $originalPrice): bool
     {
+        return $this->pushShopeeVariantMutation(
+            $variant,
+            fn ($shop) => $this->shopeeClient->updatePrice($shop, (int) $variant->product->shopee_item_id, [
+                [
+                    'model_id' => (int) $variant->shopee_model_id,
+                    'original_price' => $originalPrice,
+                ],
+            ]),
+        );
+    }
+
+    /** Push a live Shopee mutation when connected, converting API rejections into HTTP 422 before mutating local DB. */
+    private function pushShopeeVariantMutation(ProductVariant $variant, callable $operation): bool
+    {
         $shop = $variant->product->shopeeShop;
         if ($shop->status !== 'connected') {
             return false;
         }
 
-        $this->shopeeClient->updatePrice($shop, (int) $variant->product->shopee_item_id, [
-            [
-                'model_id' => (int) $variant->shopee_model_id,
-                'original_price' => $originalPrice,
-            ],
-        ]);
+        try {
+            $operation($shop);
+        } catch (RuntimeException $e) {
+            throw new HttpException(422, $e->getMessage(), $e);
+        }
 
         return true;
     }
