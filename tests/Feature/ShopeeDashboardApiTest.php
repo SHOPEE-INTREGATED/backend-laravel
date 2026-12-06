@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Jobs\ProcessShopeeWebhookJob;
 use App\Models\FeeDriftAlert;
 use App\Models\Order;
+use App\Models\OrderFinancial;
+use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\ShopeeShop;
@@ -943,5 +945,138 @@ class ShopeeDashboardApiTest extends TestCase
             'item_list' => [],
         ]);
         $this->assertSame('CANCELLED', $cancelled->internal_fulfillment_status);
+    }
+
+    public function test_strategy_analytics_uses_variant_fee_schema_and_actual_escrow_allocation(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        $shop = ShopeeShop::query()->create([
+            'shop_id' => 334455,
+            'shop_name' => 'Gesi Fresh Strategy Test',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'tok',
+            'refresh_token' => 'ref',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        $productA = Product::query()->create([
+            'shopee_shop_id' => $shop->id,
+            'shopee_item_id' => 55001,
+            'item_name' => 'Produk Skema Khusus',
+            'status' => 'NORMAL',
+            'has_model' => false,
+            'total_sold_shopee' => 2,
+        ]);
+
+        // Custom fee schema: 10% commission + Rp 1,000 fixed fee per order
+        $variantSchema = ProductVariant::query()->create([
+            'product_id' => $productA->id,
+            'shopee_model_id' => 0,
+            'sku' => 'STRAT-SCH-01',
+            'variant_name' => 'Standar',
+            'original_price' => 50000,
+            'current_price' => 50000,
+            'stock' => 20,
+            'hpp_amount' => 30000,
+            'packaging_cost' => 0,
+            'target_margin_percent' => 15,
+            'shopee_fee_schema' => [
+                'commission_rate' => 10.0,
+                'fixed_fee_per_order' => 1000.0,
+                'program_fees' => [],
+            ],
+        ]);
+
+        $productB = Product::query()->create([
+            'shopee_shop_id' => $shop->id,
+            'shopee_item_id' => 55002,
+            'item_name' => 'Produk Escrow Aktual',
+            'status' => 'NORMAL',
+            'has_model' => false,
+            'total_sold_shopee' => 1,
+        ]);
+
+        // No custom schema on variantB; relies on actual OrderFinancial escrow allocation
+        $variantActual = ProductVariant::query()->create([
+            'product_id' => $productB->id,
+            'shopee_model_id' => 0,
+            'sku' => 'STRAT-ACT-02',
+            'variant_name' => 'Standar',
+            'original_price' => 100000,
+            'current_price' => 100000,
+            'stock' => 10,
+            'hpp_amount' => 60000,
+            'packaging_cost' => 0,
+            'target_margin_percent' => 15,
+        ]);
+
+        $order = Order::query()->create([
+            'shopee_shop_id' => $shop->id,
+            'shopee_order_sn' => '261206STRAT01',
+            'order_status' => 'COMPLETED',
+            'internal_fulfillment_status' => 'HANDED_OVER',
+            'total_amount' => 200000,
+            'order_created_at' => now(),
+        ]);
+
+        OrderItem::query()->create([
+            'order_id' => $order->id,
+            'product_variant_id' => $variantSchema->id,
+            'shopee_item_id' => 55001,
+            'shopee_model_id' => 0,
+            'sku_snapshot' => 'STRAT-SCH-01',
+            'item_name_snapshot' => 'Produk Skema Khusus',
+            'variant_name_snapshot' => 'Standar',
+            'quantity' => 2,
+            'original_price' => 50000,
+            'selling_price' => 50000,
+            'hpp_snapshot' => 30000,
+            'packaging_cost_snapshot' => 0,
+        ]);
+
+        OrderItem::query()->create([
+            'order_id' => $order->id,
+            'product_variant_id' => $variantActual->id,
+            'shopee_item_id' => 55002,
+            'shopee_model_id' => 0,
+            'sku_snapshot' => 'STRAT-ACT-02',
+            'item_name_snapshot' => 'Produk Escrow Aktual',
+            'variant_name_snapshot' => 'Standar',
+            'quantity' => 1,
+            'original_price' => 100000,
+            'selling_price' => 100000,
+            'hpp_snapshot' => 60000,
+            'packaging_cost_snapshot' => 0,
+        ]);
+
+        // Real escrow: 190,000 (95% of 200,000) -> 5% effective deduction, NOT flat 14%
+        OrderFinancial::query()->create([
+            'order_id' => $order->id,
+            'seller_gross_sales' => 200000,
+            'escrow_amount' => 190000,
+            'commission_fee' => 8000,
+            'service_fee' => 2000,
+            'seller_transaction_fee' => 0,
+            'campaign_fee' => 0,
+            'voucher_from_seller' => 0,
+            'total_hpp' => 120000,
+            'gross_profit' => 70000,
+            'is_estimated' => false,
+        ]);
+
+        $res = $this->actingAs($user)
+            ->getJson('/api/analytics/strategy?days=30')
+            ->assertOk();
+
+        $quadrant = collect($res->json('strategy.product_quadrant'))->keyBy('variant_id');
+
+        // Variant A: revenue=100,000, hpp=60,000, schema fee=10%+1000 => escrow=89,000 => margin=(89000-60000)/100000 = 29%
+        $this->assertEqualsWithDelta(29.0, $quadrant[$variantSchema->id]['estimated_margin_percent'], 0.01);
+
+        // Variant B: revenue=100,000, hpp=60,000, allocated actual escrow=95,000 => margin=(95000-60000)/100000 = 35%
+        $this->assertEqualsWithDelta(35.0, $quadrant[$variantActual->id]['estimated_margin_percent'], 0.01);
     }
 }

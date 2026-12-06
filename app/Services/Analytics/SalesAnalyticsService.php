@@ -8,6 +8,7 @@ use App\Models\OrderFinancial;
 use App\Models\OrderItem;
 use App\Models\ProductVariant;
 use App\Models\ShopeeShop;
+use App\Models\ShopFeeConfig;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -146,23 +147,48 @@ class SalesAnalyticsService
             ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
             ->get();
 
+        $shopDefaultFeeConfig = ShopFeeConfig::query()
+            ->where('shopee_shop_id', $shop->id)
+            ->where('is_active', true)
+            ->orderByDesc('is_default')
+            ->first();
+
         $salesByVariant = OrderItem::query()
-            ->selectRaw('product_variant_id, SUM(quantity) as qty_sold, SUM(selling_price * quantity) as revenue, SUM((hpp_snapshot + packaging_cost_snapshot) * quantity) as hpp_cost, MAX(orders.order_created_at) as last_sold_at')
+            ->selectRaw(
+                'order_items.product_variant_id, '.
+                'SUM(order_items.quantity) as qty_sold, '.
+                'SUM(order_items.selling_price * order_items.quantity) as revenue, '.
+                'SUM((order_items.hpp_snapshot + order_items.packaging_cost_snapshot) * order_items.quantity) as hpp_cost, '.
+                'COUNT(DISTINCT orders.id) as order_count, '.
+                'SUM(CASE WHEN COALESCE(order_financials.seller_gross_sales, 0) > 0 '.
+                'THEN order_financials.escrow_amount * ((order_items.selling_price * order_items.quantity * 1.0) / order_financials.seller_gross_sales) '.
+                'ELSE NULL END) as allocated_escrow, '.
+                'MAX(orders.order_created_at) as last_sold_at'
+            )
             ->join('orders', 'orders.id', '=', 'order_items.order_id')
+            ->leftJoin('order_financials', 'order_financials.order_id', '=', 'orders.id')
             ->where('orders.shopee_shop_id', $shop->id)
             ->whereBetween('orders.order_created_at', [$from->copy()->startOfDay(), $to->copy()->endOfDay()])
             ->whereNotIn('orders.order_status', ['CANCELLED', 'UNPAID'])
-            ->whereNotNull('product_variant_id')
-            ->groupBy('product_variant_id')
+            ->whereNotNull('order_items.product_variant_id')
+            ->groupBy('order_items.product_variant_id')
             ->get()
             ->keyBy('product_variant_id');
 
-        $rows = $variants->map(function (ProductVariant $variant) use ($salesByVariant) {
+        $rows = $variants->map(function (ProductVariant $variant) use ($salesByVariant, $shopDefaultFeeConfig) {
             $stat = $salesByVariant->get($variant->id);
             $qtySold = (int) ($stat->qty_sold ?? 0);
+            $orderCount = (int) ($stat->order_count ?? 0);
             $revenue = round((float) ($stat->revenue ?? 0), 2);
             $hppCost = round((float) ($stat->hpp_cost ?? 0), 2);
-            $estimatedMargin = $revenue > 0 ? round((($revenue * 0.86 - $hppCost) / $revenue) * 100, 2) : 0.0;
+            $estimatedEscrow = $this->estimateVariantNetEscrow(
+                $variant,
+                $revenue,
+                $orderCount,
+                isset($stat?->allocated_escrow) ? (float) $stat->allocated_escrow : null,
+                $shopDefaultFeeConfig,
+            );
+            $estimatedMargin = $revenue > 0 ? round((($estimatedEscrow - $hppCost) / $revenue) * 100, 2) : 0.0;
             $trappedCapital = $variant->trappedCapital();
 
             return [
@@ -260,6 +286,43 @@ class SalesAnalyticsService
             'hourly_heatmap' => $heatmapPoints,
             'fee_breakdown' => $feeBreakdown,
         ];
+    }
+
+    private function estimateVariantNetEscrow(
+        ProductVariant $variant,
+        float $revenue,
+        int $orderCount,
+        ?float $allocatedEscrow,
+        ?ShopFeeConfig $shopDefaultFeeConfig,
+    ): float {
+        if ($revenue <= 0) {
+            return 0.0;
+        }
+
+        // Priority 1: Variant's own saved Shopee fee schema configured in Perhitungan HPP
+        $variantFee = $variant->resolveShopeeFeeConfig();
+        if ($variantFee->totalPercentRate() > 0 || $variantFee->totalFixedFee() > 0) {
+            $percentFee = $revenue * ($variantFee->totalPercentRate() / 100.0);
+            $fixedFee = $variantFee->totalFixedFee() * max(1, $orderCount);
+
+            return max(0.0, round($revenue - $percentFee - $fixedFee, 2));
+        }
+
+        // Priority 2: Proportional actual/estimated escrow recorded on matching orders
+        if ($allocatedEscrow !== null && $allocatedEscrow > 0) {
+            return round($allocatedEscrow, 2);
+        }
+
+        // Priority 3: Active default ShopFeeConfig
+        if ($shopDefaultFeeConfig && ($shopDefaultFeeConfig->totalPercentRate() > 0 || $shopDefaultFeeConfig->totalFixedFee() > 0)) {
+            $percentFee = $revenue * ($shopDefaultFeeConfig->totalPercentRate() / 100.0);
+            $fixedFee = $shopDefaultFeeConfig->totalFixedFee() * max(1, $orderCount);
+
+            return max(0.0, round($revenue - $percentFee - $fixedFee, 2));
+        }
+
+        // Fallback when no fee schema or order financial history exists yet
+        return round($revenue * 0.86, 2);
     }
 
     private function bucketKey(Carbon $date, string $granularity): string
