@@ -30,6 +30,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::patch('/variants/{variant}/hpp', [ProductController::class, 'updateHpp']);
     Route::patch('/variants/{variant}/stock', [ProductController::class, 'updateStock']);
     Route::patch('/variants/{variant}/price', [ProductController::class, 'updatePrice']);
+    Route::patch('/variants/{variant}/fee-schema', [ProductController::class, 'updateFeeSchema']);
     Route::patch('/variants/{variant}/pricing', [ProductController::class, 'applyCalculatedPricing']);
 
     // Pricing Calculator

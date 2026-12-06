@@ -256,6 +256,71 @@ class ShopeeDashboardApiTest extends TestCase
         $this->assertSame(1250.0, (float) $calcRes->json('recommendation.fixed_fee_per_order'));
     }
 
+    public function test_per_variant_fee_schema_and_target_margin_stay_isolated_between_products(): void
+    {
+        $user = User::query()->firstOrFail();
+        $variants = ProductVariant::query()->orderBy('id')->limit(2)->get();
+        $variantA = $variants[0];
+        $variantB = $variants[1];
+
+        // Both products start with target_margin_percent = 0 and no per-product Shopee fee schema
+        $this->assertSame(0.0, (float) $variantA->target_margin_percent);
+        $this->assertSame(0.0, (float) $variantB->target_margin_percent);
+        $this->assertNull($variantA->shopee_fee_schema);
+        $this->assertNull($variantB->shopee_fee_schema);
+
+        // Saving Shopee fee schema + pricing on Variant A does not bleed into Variant B
+        $this->actingAs($user)
+            ->patchJson("/api/variants/{$variantA->id}/fee-schema", [
+                'commission_rate' => 8.0,
+                'fixed_fee_per_order' => 1500,
+                'program_fees' => [
+                    ['key' => 'promo_xtra', 'rate' => 2.0],
+                ],
+            ])
+            ->assertOk()
+            ->assertJsonPath('variant.shopee_fee_schema.commission_rate', 8)
+            ->assertJsonPath('variant.shopee_fee_schema.service_fee_rate', 2)
+            ->assertJsonPath('variant.shopee_fee_schema.fixed_fee_per_order', 1500);
+
+        $this->actingAs($user)
+            ->patchJson("/api/variants/{$variantA->id}/pricing", [
+                'original_price' => 38000,
+                'hpp_amount' => 22000,
+                'packaging_cost' => 2000,
+                'target_margin_percent' => 25,
+            ])
+            ->assertOk();
+
+        // Variant A calculates with 10% + Rp 1.500 and persists Target Profit across sessions, whereas Variant B stays at 0
+        $calcA = $this->actingAs($user)
+            ->postJson('/api/pricing-calculator/calculate', [
+                'variant_id' => $variantA->id,
+                'hpp_amount' => 22000,
+                'packaging_cost' => 2000,
+                'target_margin_percent' => 15,
+            ])
+            ->assertOk();
+        $this->assertSame(10.0, (float) $calcA->json('recommendation.fee_percent_rate'));
+        $this->assertSame(1500.0, (float) $calcA->json('recommendation.fixed_fee_per_order'));
+        $this->assertSame(15.0, (float) $variantA->fresh()->target_margin_percent);
+
+        $calcB = $this->actingAs($user)
+            ->postJson('/api/pricing-calculator/calculate', [
+                'variant_id' => $variantB->id,
+                'hpp_amount' => (float) $variantB->hpp_amount,
+                'packaging_cost' => (float) $variantB->packaging_cost,
+                'target_margin_percent' => (float) $variantB->target_margin_percent,
+            ])
+            ->assertOk();
+        $this->assertSame(0.0, (float) $calcB->json('recommendation.fee_percent_rate'));
+        $this->assertSame(0.0, (float) $calcB->json('recommendation.fixed_fee_per_order'));
+
+        $freshB = $variantB->fresh();
+        $this->assertSame(0.0, (float) $freshB->target_margin_percent);
+        $this->assertNull($freshB->shopee_fee_schema);
+    }
+
     public function test_apply_calculated_pricing_updates_price_and_hpp_atomically(): void
     {
         $user = User::query()->firstOrFail();
@@ -399,6 +464,9 @@ class ShopeeDashboardApiTest extends TestCase
         // Applying pricing calculator output pushes price update directly to connected Shopee API
         $liveProduct = Product::query()->where('shopee_shop_id', $connectedShop->id)->where('shopee_item_id', 7001)->firstOrFail();
         $liveVariant = $liveProduct->variants()->firstOrFail();
+        $this->assertSame(0.0, (float) $liveVariant->hpp_amount);
+        $this->assertSame(0.0, (float) $liveVariant->packaging_cost);
+        $this->assertSame(0.0, (float) $liveVariant->target_margin_percent);
 
         $this->actingAs($user)
             ->patchJson("/api/variants/{$liveVariant->id}/pricing", [

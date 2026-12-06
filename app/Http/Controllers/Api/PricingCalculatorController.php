@@ -41,14 +41,23 @@ class PricingCalculatorController extends Controller
         $validated = $request->validate([
             'hpp_amount' => ['required', 'numeric', 'min:0'],
             'packaging_cost' => ['required', 'numeric', 'min:0'],
+            'variant_id' => ['nullable', 'exists:product_variants,id'],
             'fee_config_id' => ['nullable', 'exists:shop_fee_configs,id'],
             'target_margin_percent' => ['required', 'numeric', 'min:0', 'max:90'],
         ]);
 
         $shop = $this->shopResolver->resolve();
-        $feeConfig = ! empty($validated['fee_config_id'])
-            ? ShopFeeConfig::query()->findOrFail($validated['fee_config_id'])
-            : ShopFeeConfig::query()->where('shopee_shop_id', $shop->id)->where('is_active', true)->orderByDesc('is_default')->firstOrFail();
+
+        if (! empty($validated['variant_id'])) {
+            $variant = ProductVariant::query()
+                ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
+                ->findOrFail($validated['variant_id']);
+            $feeConfig = $variant->resolveShopeeFeeConfig();
+        } else {
+            $feeConfig = ! empty($validated['fee_config_id'])
+                ? ShopFeeConfig::query()->findOrFail($validated['fee_config_id'])
+                : ShopFeeConfig::query()->where('shopee_shop_id', $shop->id)->where('is_active', true)->orderByDesc('is_default')->firstOrFail();
+        }
 
         try {
             $recommendation = $this->recommender->recommend(
@@ -59,6 +68,12 @@ class PricingCalculatorController extends Controller
             );
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        if (isset($variant)) {
+            $variant->update([
+                'target_margin_percent' => round((float) $validated['target_margin_percent'], 4),
+            ]);
         }
 
         return response()->json([

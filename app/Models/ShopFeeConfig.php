@@ -34,6 +34,57 @@ class ShopFeeConfig extends Model
     }
 
     /**
+     * Shared validation rules for Shopee fee schema payloads (Sections A & B).
+     *
+     * @return array<string, array<int, string>>
+     */
+    public static function schemaValidationRules(): array
+    {
+        return [
+            'commission_rate' => ['required', 'numeric', 'min:0', 'max:50'],
+            'fixed_fee_per_order' => ['required', 'numeric', 'min:0'],
+            'program_fees' => ['nullable', 'array'],
+            'program_fees.*.key' => ['required_with:program_fees', 'string', 'max:60'],
+            'program_fees.*.label' => ['sometimes', 'string', 'max:120'],
+            'program_fees.*.enabled' => ['sometimes', 'boolean'],
+            'program_fees.*.rate' => ['required_with:program_fees', 'numeric', 'min:0', 'max:50'],
+        ];
+    }
+
+    /**
+     * Normalize validated Sections A & B fee input into a canonical fee structure.
+     *
+     * @param  array<string, mixed>  $validated
+     * @return array{
+     *   commission_rate: float,
+     *   service_fee_rate: float,
+     *   transaction_fee_rate: float,
+     *   ads_buffer_rate: float,
+     *   fixed_fee_per_order: float,
+     *   extra_fees: array<int, mixed>,
+     *   program_fees: array<int, array{key: string, label: string, enabled: bool, rate: float}>
+     * }
+     */
+    public static function buildNormalizedSchema(array $validated): array
+    {
+        $programFees = self::normalizeProgramFees($validated['program_fees'] ?? null);
+        $serviceFeeTotal = round(
+            (float) collect($programFees)->where('enabled', true)->sum('rate'),
+            4,
+        );
+
+        return [
+            'commission_rate' => round((float) $validated['commission_rate'], 4),
+            'service_fee_rate' => $serviceFeeTotal,
+            'transaction_fee_rate' => 0.0,
+            'ads_buffer_rate' => 0.0,
+            'fixed_fee_per_order' => round((float) $validated['fixed_fee_per_order'], 2),
+            'extra_fees' => [],
+            'program_fees' => $programFees,
+        ];
+    }
+
+    /**
      * Build the zero-initialized list of optional Shopee program fees.
      *
      * @return array<int, array{key: string, label: string, enabled: bool, rate: float}>
@@ -64,8 +115,10 @@ class ShopFeeConfig extends Model
         return array_map(
             static function (array $def) use ($byKey): array {
                 $entry = $byKey->get($def['key'], []);
-                $enabled = (bool) ($entry['enabled'] ?? false);
                 $rate = max(0.0, round((float) ($entry['rate'] ?? 0), 4));
+                $enabled = array_key_exists('enabled', $entry)
+                    ? (bool) $entry['enabled']
+                    : $rate > 0;
 
                 return [
                     'key' => $def['key'],

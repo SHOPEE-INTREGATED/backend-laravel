@@ -20,7 +20,36 @@ class ProductVariant extends Model
             'hpp_amount' => 'float',
             'packaging_cost' => 'float',
             'target_margin_percent' => 'float',
+            'shopee_fee_schema' => 'array',
         ];
+    }
+
+    /**
+     * Resolve an effective ShopFeeConfig instance from this variant's saved schema (or zeroed defaults).
+     */
+    public function resolveShopeeFeeConfig(): ShopFeeConfig
+    {
+        $schema = $this->shopee_fee_schema;
+
+        if (! is_array($schema)) {
+            return new ShopFeeConfig([
+                'commission_rate' => 0.0,
+                'service_fee_rate' => 0.0,
+                'transaction_fee_rate' => 0.0,
+                'ads_buffer_rate' => 0.0,
+                'fixed_fee_per_order' => 0.0,
+                'extra_fees' => [],
+                'program_fees' => ShopFeeConfig::defaultProgramFees(),
+            ]);
+        }
+
+        $normalized = ShopFeeConfig::buildNormalizedSchema([
+            'commission_rate' => $schema['commission_rate'] ?? 0,
+            'fixed_fee_per_order' => $schema['fixed_fee_per_order'] ?? 0,
+            'program_fees' => $schema['program_fees'] ?? [],
+        ]);
+
+        return new ShopFeeConfig($normalized);
     }
 
     public function product(): BelongsTo

@@ -114,38 +114,21 @@ class FeeConfigController extends Controller
 
     private function validateFeePayload(Request $request): array
     {
-        $validated = $request->validate([
-            'name' => ['sometimes', 'string', 'max:120'],
-            'is_default' => ['sometimes', 'boolean'],
-            'commission_rate' => ['required', 'numeric', 'min:0', 'max:50'],
-            'fixed_fee_per_order' => ['required', 'numeric', 'min:0'],
-            'program_fees' => ['nullable', 'array'],
-            'program_fees.*.key' => ['required_with:program_fees', 'string', 'max:60'],
-            'program_fees.*.label' => ['sometimes', 'string', 'max:120'],
-            'program_fees.*.enabled' => ['required_with:program_fees', 'boolean'],
-            'program_fees.*.rate' => ['required_with:program_fees', 'numeric', 'min:0', 'max:50'],
-            'effective_from' => ['nullable', 'date'],
-            'notes' => ['nullable', 'string', 'max:500'],
-        ]);
+        $validated = $request->validate(array_merge(
+            ShopFeeConfig::schemaValidationRules(),
+            [
+                'name' => ['sometimes', 'string', 'max:120'],
+                'is_default' => ['sometimes', 'boolean'],
+                'effective_from' => ['nullable', 'date'],
+                'notes' => ['nullable', 'string', 'max:500'],
+            ],
+        ));
 
-        $programFees = ShopFeeConfig::normalizeProgramFees($validated['program_fees'] ?? null);
-        $serviceFeeTotal = round(
-            (float) collect($programFees)->where('enabled', true)->sum('rate'),
-            4,
-        );
-
-        return [
+        return array_merge(ShopFeeConfig::buildNormalizedSchema($validated), [
             'name' => $validated['name'] ?? 'Skema Potongan Shopee',
             'is_default' => (bool) ($validated['is_default'] ?? true),
-            'commission_rate' => round((float) $validated['commission_rate'], 4),
-            'service_fee_rate' => $serviceFeeTotal,
-            'transaction_fee_rate' => 0.0,
-            'ads_buffer_rate' => 0.0,
-            'fixed_fee_per_order' => round((float) $validated['fixed_fee_per_order'], 2),
-            'extra_fees' => [],
-            'program_fees' => $programFees,
             'effective_from' => $validated['effective_from'] ?? now()->toDateString(),
             'notes' => $validated['notes'] ?? null,
-        ];
+        ]);
     }
 }

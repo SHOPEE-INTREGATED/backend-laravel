@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\HppHistory;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Models\ShopFeeConfig;
 use App\Services\Analytics\SalesAnalyticsService;
 use App\Services\Shopee\ActiveShopResolver;
 use App\Services\Shopee\ShopeeClient;
@@ -194,6 +195,21 @@ class ProductController extends Controller
                 : 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP lokal (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
             'pushed_to_shopee' => $pushedToShopee,
             'variant' => $variant->fresh(['product', 'hppHistories']),
+        ]);
+    }
+
+    public function updateFeeSchema(Request $request, ProductVariant $variant): JsonResponse
+    {
+        $validated = $request->validate(ShopFeeConfig::schemaValidationRules());
+        $normalized = ShopFeeConfig::buildNormalizedSchema($validated);
+
+        $variant->update([
+            'shopee_fee_schema' => $normalized,
+        ]);
+
+        return response()->json([
+            'message' => 'Skema potongan Shopee untuk produk ini berhasil disimpan.',
+            'variant' => $variant->fresh(['product']),
         ]);
     }
 

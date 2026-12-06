@@ -121,8 +121,9 @@ class DatabaseSeeder extends Seeder
                     'stock' => $item['stock'],
                     'hpp_amount' => $hpp,
                     'packaging_cost' => $packCost,
-                    'target_margin_percent' => 20,
-                    'fee_config_id' => $feeConfig->id,
+                    'target_margin_percent' => 0,
+                    'fee_config_id' => null,
+                    'shopee_fee_schema' => null,
                 ]
             );
 
