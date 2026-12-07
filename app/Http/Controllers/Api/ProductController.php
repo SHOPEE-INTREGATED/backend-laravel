@@ -166,7 +166,7 @@ class ProductController extends Controller
         return response()->json([
             'message' => $pushedToShopee
                 ? 'Stok berhasil diperbarui ke Shopee dan database lokal.'
-                : 'Stok lokal diperbarui (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+                : 'Stok lokal diperbarui (toko Shopee belum terhubung untuk sinkronisasi langsung).',
             'pushed_to_shopee' => $pushedToShopee,
             'variant' => $variant->fresh(),
         ]);
@@ -191,7 +191,7 @@ class ProductController extends Controller
         return response()->json([
             'message' => $pushedToShopee
                 ? 'Harga jual berhasil diperbarui ke Shopee dan database lokal.'
-                : 'Harga lokal diperbarui (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+                : 'Harga lokal diperbarui (toko Shopee belum terhubung untuk sinkronisasi langsung).',
             'pushed_to_shopee' => $pushedToShopee,
             'variant' => $variant->fresh(),
         ]);
@@ -231,7 +231,7 @@ class ProductController extends Controller
         return response()->json([
             'message' => $pushedToShopee
                 ? 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP serta disinkronkan ke Shopee.'
-                : 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP lokal (mode demo: hubungkan toko Shopee untuk sinkronisasi langsung).',
+                : 'Harga jual, HPP, biaya packing, dan target profit berhasil disesuaikan ke Produk & HPP lokal (toko Shopee belum terhubung untuk sinkronisasi langsung).',
             'pushed_to_shopee' => $pushedToShopee,
             'variant' => $variant->fresh(['product', 'hppHistories']),
         ]);

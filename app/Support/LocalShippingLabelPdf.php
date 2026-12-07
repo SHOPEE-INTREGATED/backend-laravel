@@ -4,25 +4,25 @@ namespace App\Support;
 
 use App\Models\Order;
 
-class DemoShippingLabelPdf
+class LocalShippingLabelPdf
 {
     /**
-     * Render a minimal, valid A5 shipping label PDF for demo-mode orders.
+     * Render a minimal, valid A5 local shipping label PDF when Shopee AWB API is not connected.
      */
     public static function render(Order $order): string
     {
         $order->loadMissing(['items', 'shopeeShop']);
 
-        $shopName = self::sanitizeText($order->shopeeShop?->shop_name ?: 'Gesi Fresh');
+        $shopName = self::sanitizeText($order->shopeeShop?->shop_name ?: 'Shopee Seller');
         $orderSn = self::sanitizeText($order->shopee_order_sn);
         $carrier = self::sanitizeText($order->shipping_carrier ?: 'Belum ditentukan');
-        $tracking = self::sanitizeText($order->tracking_number ?: 'DEMO-BELUM-ATUR-KIRIM');
+        $tracking = self::sanitizeText($order->tracking_number ?: 'BELUM-ATUR-KIRIM');
         $recipient = self::sanitizeText($order->recipient_name ?: $order->buyer_username ?: 'Pembeli Shopee');
         $status = self::sanitizeText($order->order_status);
         $createdAt = $order->order_created_at?->timezone('Asia/Jakarta')->format('d M Y H:i') ?? '-';
 
         $lines = [
-            ['font' => 'F2', 'size' => 14, 'text' => 'RESI PENGIRIMAN SHOPEE (MODE DEMO)'],
+            ['font' => 'F2', 'size' => 14, 'text' => 'RESI PENGIRIMAN SHOPEE (LOKAL)'],
             ['font' => 'F1', 'size' => 9, 'text' => "Toko Pengirim: {$shopName}"],
             ['font' => 'F1', 'size' => 9, 'text' => '------------------------------------------------------------'],
             ['font' => 'F2', 'size' => 11, 'text' => "No. Pesanan : {$orderSn}"],
@@ -53,7 +53,7 @@ class DemoShippingLabelPdf
         $totalRp = number_format((float) $order->total_amount, 0, ',', '.');
         $lines[] = ['font' => 'F1', 'size' => 9, 'text' => '------------------------------------------------------------'];
         $lines[] = ['font' => 'F2', 'size' => 10, 'text' => "Total Pesanan: Rp {$totalRp}"];
-        $lines[] = ['font' => 'F1', 'size' => 8, 'text' => 'Catatan: Label simulasi lokal. Hubungkan Shopee API untuk AWB resmi.'];
+        $lines[] = ['font' => 'F1', 'size' => 8, 'text' => 'Catatan: Label sementara lokal. Hubungkan Shopee API untuk AWB resmi.'];
 
         return self::buildPdfDocument($lines);
     }

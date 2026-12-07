@@ -13,11 +13,11 @@ use App\Models\ShopeeShop;
 use App\Models\ShopFeeConfig;
 use App\Models\User;
 use App\Models\WebhookEvent;
-use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpClientRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Fixtures\ShopeeTestDataSeeder;
 use Tests\TestCase;
 
 class ShopeeDashboardApiTest extends TestCase
@@ -27,7 +27,7 @@ class ShopeeDashboardApiTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->seed(DatabaseSeeder::class);
+        $this->seed(ShopeeTestDataSeeder::class);
     }
 
     public function test_unauthenticated_requests_are_rejected_and_login_works(): void
@@ -694,11 +694,11 @@ class ShopeeDashboardApiTest extends TestCase
                 'status_counts' => ['ALL', 'READY_TO_SHIP', 'PROCESSED', 'SHIPPED', 'COMPLETED', 'CANCELLED'],
             ]);
 
-        // Demo order sync surfaces HTTP 422 cleanly instead of 500
-        $demoSync = $this->actingAs($user)
+        // Unconnected shop order sync surfaces HTTP 422 cleanly instead of 500
+        $unconnectedSync = $this->actingAs($user)
             ->postJson('/api/orders/sync', ['days' => 15])
             ->assertStatus(422);
-        $this->assertStringContainsString('mode demo', (string) $demoSync->json('message'));
+        $this->assertStringContainsString('belum terhubung', strtolower((string) $unconnectedSync->json('message')));
 
         // Cancelled order has no shipping label
         $cancelledOrder = Order::query()->where('shopee_shop_id', $demoShop->id)->where('order_status', 'CANCELLED')->first();

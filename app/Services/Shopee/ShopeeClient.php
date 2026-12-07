@@ -74,8 +74,8 @@ class ShopeeClient
 
     public function ensureFreshToken(ShopeeShop $shop): ShopeeShop
     {
-        if ($shop->status === 'demo') {
-            throw new RuntimeException('Toko saat ini dalam mode demo. Hubungkan toko Shopee Anda melalui menu Settings terlebih dahulu.');
+        if ($shop->status === 'demo' || ($shop->status !== 'connected' && ! $shop->access_token)) {
+            throw new RuntimeException('Toko Shopee belum terhubung. Hubungkan toko Shopee Anda melalui menu Settings terlebih dahulu.');
         }
 
         if (! $shop->access_token) {

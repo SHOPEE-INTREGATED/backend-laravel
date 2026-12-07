@@ -25,7 +25,7 @@ class ActiveShopResolver
     {
         $shop = $this->resolveOptional();
         if (! $shop) {
-            throw new HttpException(422, 'Belum ada data toko Shopee. Hubungkan toko atau jalankan seeder terlebih dahulu.');
+            throw new HttpException(422, 'Toko Shopee belum terhubung. Silakan hubungkan toko Shopee melalui menu Settings.');
         }
 
         return $shop;

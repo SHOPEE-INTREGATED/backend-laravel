@@ -8,7 +8,7 @@ use App\Models\ShopeeShop;
 use App\Services\Shopee\ActiveShopResolver;
 use App\Services\Shopee\ShopeeClient;
 use App\Services\Shopee\ShopeeSyncService;
-use App\Support\DemoShippingLabelPdf;
+use App\Support\LocalShippingLabelPdf;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -128,15 +128,15 @@ class OrderController extends Controller
             ]);
         }
 
-        // Demo mode simulation
+        // Local fallback when Shopee is not connected yet
         $order->update([
             'order_status' => 'PROCESSED',
             'internal_fulfillment_status' => 'PACKED',
-            'tracking_number' => $order->tracking_number ?: 'SPXDEMO'.now()->format('His'),
+            'tracking_number' => $order->tracking_number ?: 'SPXLOKAL'.now()->format('His'),
         ]);
 
         return response()->json([
-            'message' => 'Simulasi atur pengiriman berhasil (mode demo). Hubungkan akun Shopee untuk memanggil Logistics API asli.',
+            'message' => 'Pengiriman diperbarui secara lokal. Hubungkan toko Shopee untuk mengirim via Logistics API resmi.',
             'order' => $order->fresh(['items', 'financial']),
         ]);
     }
@@ -153,14 +153,14 @@ class OrderController extends Controller
         $shop = $order->shopeeShop;
 
         if ($shop->status !== 'connected') {
-            $pdfBytes = DemoShippingLabelPdf::render($order);
+            $pdfBytes = LocalShippingLabelPdf::render($order);
             if ($order->internal_fulfillment_status === 'UNPROCESSED') {
                 $order->update(['internal_fulfillment_status' => 'LABEL_PRINTED']);
             }
 
             return response($pdfBytes, 200, [
                 'Content-Type' => 'application/pdf',
-                'Content-Disposition' => 'inline; filename="resi-demo-'.$order->shopee_order_sn.'.pdf"',
+                'Content-Disposition' => 'inline; filename="resi-lokal-'.$order->shopee_order_sn.'.pdf"',
             ]);
         }
 
