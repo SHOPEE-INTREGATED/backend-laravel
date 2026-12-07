@@ -20,7 +20,7 @@ class ShopeeWebhookController extends Controller
         $rawBody = $request->getContent();
         $receivedSignature = (string) $request->header('Authorization', '');
         $partnerKey = (string) config('shopee.partner_key', '');
-        $callbackUrl = (string) config('shopee.webhook_url', $request->fullUrl());
+        $callbackUrl = (string) (config('shopee.webhook_url') ?: $request->fullUrl());
 
         if ($partnerKey === '' || ! $this->signature->verifyWebhook($callbackUrl, $rawBody, $partnerKey, $receivedSignature)) {
             return response()->json(['message' => 'Invalid signature'], 401);

@@ -10,9 +10,13 @@ use App\Models\WebhookEvent;
 use App\Services\Shopee\ActiveShopResolver;
 use App\Services\Shopee\ShopeeClient;
 use App\Services\Shopee\ShopeeSyncService;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+use Throwable;
 
 class ShopeeAuthController extends Controller
 {
@@ -49,6 +53,7 @@ class ShopeeAuthController extends Controller
                 ->limit(10)
                 ->get(),
             'recent_webhooks' => WebhookEvent::query()
+                ->where('shopee_shop_id', $shop->shop_id)
                 ->latest('id')
                 ->limit(10)
                 ->get(['id', 'shopee_shop_id', 'event_code', 'event_name', 'order_sn', 'status', 'error_message', 'received_at', 'processed_at']),
@@ -57,8 +62,14 @@ class ShopeeAuthController extends Controller
 
     public function authUrl(): JsonResponse
     {
+        try {
+            $authUrl = $this->shopeeClient->buildAuthUrl();
+        } catch (RuntimeException $e) {
+            throw new HttpException(422, $e->getMessage(), $e);
+        }
+
         return response()->json([
-            'auth_url' => $this->shopeeClient->buildAuthUrl(),
+            'auth_url' => $authUrl,
         ]);
     }
 
@@ -72,7 +83,11 @@ class ShopeeAuthController extends Controller
             return redirect()->away($frontendUrl.'/settings?shopee=error&reason=missing_params');
         }
 
-        $tokenData = $this->shopeeClient->exchangeCodeForToken($code, $shopId);
+        try {
+            $tokenData = $this->shopeeClient->exchangeCodeForToken($code, $shopId);
+        } catch (Throwable) {
+            return redirect()->away($frontendUrl.'/settings?shopee=error&reason=token_exchange_failed');
+        }
 
         $shop = ShopeeShop::query()->updateOrCreate(
             ['shop_id' => $shopId],
@@ -102,16 +117,28 @@ class ShopeeAuthController extends Controller
         $this->ensureDefaultFeeConfig($shop);
 
         $syncedCount = 0;
+        $syncedOrders = 0;
         $syncWarning = false;
         try {
             $syncedCount = $this->syncService->syncProducts($shop);
-        } catch (\Throwable) {
+        } catch (Throwable) {
             $syncWarning = true;
+        }
+
+        try {
+            $syncedOrders = $this->syncService->syncOrders(
+                $shop,
+                Carbon::now('Asia/Jakarta')->subDays(14),
+                Carbon::now('Asia/Jakarta'),
+            );
+        } catch (Throwable) {
+            // Keep initial connection smooth; orders can still be synced via Sync Order or scheduler
         }
 
         $query = http_build_query(array_filter([
             'shopee' => 'connected',
             'synced_products' => $syncedCount,
+            'synced_orders' => $syncedOrders > 0 ? $syncedOrders : null,
             'sync_warning' => $syncWarning ? 1 : null,
         ], static fn ($value) => $value !== null));
 
@@ -144,7 +171,12 @@ class ShopeeAuthController extends Controller
     public function refreshToken(): JsonResponse
     {
         $shop = $this->shopResolver->resolve();
-        $updated = $this->shopeeClient->refreshAccessToken($shop);
+
+        try {
+            $updated = $this->shopeeClient->refreshAccessToken($shop);
+        } catch (RuntimeException $e) {
+            throw new HttpException(422, $e->getMessage(), $e);
+        }
 
         return response()->json([
             'message' => 'Token Shopee berhasil diperbarui.',

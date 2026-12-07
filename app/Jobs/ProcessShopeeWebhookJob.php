@@ -36,8 +36,8 @@ class ProcessShopeeWebhookJob implements ShouldQueue
             $shopId = (int) ($payload['shop_id'] ?? $event->shopee_shop_id ?? 0);
             $shop = ShopeeShop::query()->where('shop_id', $shopId)->first();
 
-            // Code 3 = order_status_push
-            if ($shop && (int) $event->event_code === 3 && ! empty($payload['data']['order_sn'])) {
+            // Code 3 = order_status_push, Code 4 = order_trackingno_push
+            if ($shop && in_array((int) $event->event_code, [3, 4], true) && ! empty($payload['data']['order_sn'])) {
                 $orderSn = (string) $payload['data']['order_sn'];
                 $detailRes = $client->getOrderDetail($shop, [$orderSn]);
 
@@ -48,6 +48,9 @@ class ProcessShopeeWebhookJob implements ShouldQueue
                         $driftDetector->evaluate($shop);
                     }
                 }
+            } elseif ($shop && (int) $event->event_code === 2) {
+                // Code 2 = shop_authorization_canceled_push
+                $shop->update(['status' => 'disconnected']);
             }
 
             $event->update([

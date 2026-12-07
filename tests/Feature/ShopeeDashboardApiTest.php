@@ -12,6 +12,7 @@ use App\Models\ProductVariant;
 use App\Models\ShopeeShop;
 use App\Models\ShopFeeConfig;
 use App\Models\User;
+use App\Models\WebhookEvent;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpClientRequest;
@@ -1078,5 +1079,168 @@ class ShopeeDashboardApiTest extends TestCase
 
         // Variant B: revenue=100,000, hpp=60,000, allocated actual escrow=95,000 => margin=(95000-60000)/100000 = 35%
         $this->assertEqualsWithDelta(35.0, $quadrant[$variantActual->id]['estimated_margin_percent'], 0.01);
+    }
+
+    public function test_shopee_settings_auth_url_validation_callback_failure_and_scoped_webhooks(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        // Missing credentials return HTTP 422 cleanly instead of 500
+        config([
+            'shopee.partner_id' => '',
+            'shopee.partner_key' => '',
+            'shopee.frontend_url' => 'http://localhost:5173',
+        ]);
+
+        $this->actingAs($user)
+            ->getJson('/api/shopee/auth-url')
+            ->assertStatus(422);
+
+        // Failed OAuth token exchange redirects cleanly back to Settings error state
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        Http::fake([
+            '*/api/v2/auth/token/get*' => Http::response([
+                'error' => 'error_auth',
+                'message' => 'Invalid code',
+            ], 400),
+        ]);
+
+        $this->get('/api/shopee/callback?code=expired_code&shop_id=555666')
+            ->assertRedirect('http://localhost:5173/settings?shopee=error&reason=token_exchange_failed');
+
+        // Webhook logs in /api/shopee/status are scoped strictly to the active shop's shop_id
+        $activeShop = ShopeeShop::query()->firstOrFail();
+        WebhookEvent::query()->create([
+            'shopee_shop_id' => $activeShop->shop_id,
+            'event_code' => 3,
+            'event_name' => 'order_status_push',
+            'order_sn' => '261207MINE01',
+            'payload' => ['shop_id' => $activeShop->shop_id],
+            'status' => 'processed',
+            'received_at' => now(),
+        ]);
+
+        WebhookEvent::query()->create([
+            'shopee_shop_id' => 111222333,
+            'event_code' => 3,
+            'event_name' => 'order_status_push',
+            'order_sn' => '261207OTHER01',
+            'payload' => ['shop_id' => 111222333],
+            'status' => 'processed',
+            'received_at' => now(),
+        ]);
+
+        $statusRes = $this->actingAs($user)
+            ->getJson('/api/shopee/status')
+            ->assertOk();
+
+        $orderSns = collect($statusRes->json('recent_webhooks'))->pluck('order_sn')->all();
+        $this->assertContains('261207MINE01', $orderSns);
+        $this->assertNotContains('261207OTHER01', $orderSns);
+    }
+
+    public function test_go_live_webhook_tracking_revocation_and_refresh_token_guards(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        // Demo shop refresh-token returns HTTP 422 cleanly instead of 500
+        $this->actingAs($user)
+            ->postJson('/api/shopee/refresh-token')
+            ->assertStatus(422);
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        $connectedShop = ShopeeShop::query()->create([
+            'shop_id' => 223344,
+            'shop_name' => 'Gesi Fresh Live Webhooks',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'tok_old',
+            'refresh_token' => 'ref_old',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        Http::fake([
+            '*/api/v2/auth/access_token/get*' => Http::response([
+                'access_token' => 'tok_new',
+                'refresh_token' => 'ref_new',
+                'expire_in' => 14400,
+            ]),
+            '*/api/v2/order/get_order_detail*' => Http::response([
+                'response' => [
+                    'order_list' => [[
+                        'order_sn' => '261207TRACK01',
+                        'order_status' => 'PROCESSED',
+                        'shipping_carrier' => 'Shopee Express',
+                        'tracking_no' => 'SPX-WEBHOOK-555',
+                        'total_amount' => 45000,
+                        'item_list' => [],
+                    ]],
+                ],
+            ]),
+        ]);
+
+        // Refresh token endpoint succeeds when connected
+        $this->actingAs($user)
+            ->postJson('/api/shopee/refresh-token')
+            ->assertOk()
+            ->assertJsonStructure(['message', 'token_expires_at']);
+        $this->assertSame('tok_new', $connectedShop->fresh()->access_token);
+
+        // Code 4 (order_trackingno_push) updates tracking number automatically
+        $trackingEvent = WebhookEvent::query()->create([
+            'shopee_shop_id' => $connectedShop->shop_id,
+            'event_code' => 4,
+            'event_name' => 'order_trackingno_push',
+            'order_sn' => '261207TRACK01',
+            'payload' => [
+                'shop_id' => $connectedShop->shop_id,
+                'code' => 4,
+                'data' => ['order_sn' => '261207TRACK01'],
+            ],
+            'status' => 'pending',
+            'received_at' => now(),
+        ]);
+
+        (new ProcessShopeeWebhookJob($trackingEvent->id))->handle(
+            app(\App\Services\Shopee\ShopeeClient::class),
+            app(\App\Services\Shopee\ShopeeSyncService::class),
+            app(\App\Services\Analytics\FeeDriftDetectorService::class),
+        );
+
+        $syncedOrder = Order::query()->where('shopee_order_sn', '261207TRACK01')->firstOrFail();
+        $this->assertSame('SPX-WEBHOOK-555', $syncedOrder->tracking_number);
+        $this->assertSame('PACKED', $syncedOrder->internal_fulfillment_status);
+
+        // Code 2 (shop_authorization_canceled_push) marks shop disconnected
+        $revokeEvent = WebhookEvent::query()->create([
+            'shopee_shop_id' => $connectedShop->shop_id,
+            'event_code' => 2,
+            'event_name' => 'shop_authorization_canceled_push',
+            'payload' => [
+                'shop_id' => $connectedShop->shop_id,
+                'code' => 2,
+            ],
+            'status' => 'pending',
+            'received_at' => now(),
+        ]);
+
+        (new ProcessShopeeWebhookJob($revokeEvent->id))->handle(
+            app(\App\Services\Shopee\ShopeeClient::class),
+            app(\App\Services\Shopee\ShopeeSyncService::class),
+            app(\App\Services\Analytics\FeeDriftDetectorService::class),
+        );
+
+        $this->assertSame('disconnected', $connectedShop->fresh()->status);
     }
 }
