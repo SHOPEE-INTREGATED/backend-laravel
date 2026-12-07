@@ -180,16 +180,16 @@ class ShopeeAuthController extends Controller
 
     public function logo(): JsonResponse
     {
-        $shop = $this->shopResolver->resolveOptional();
-
-        return response()->json([
-            'brand_logo' => $shop?->brand_logo,
-            'shop_name' => $shop?->shop_name,
-        ]);
+        return response()->json($this->shopResolver->brandPayload());
     }
 
     public function updateLogo(Request $request): JsonResponse
     {
+        $shop = $this->shopResolver->resolve();
+        if ($shop->status !== 'connected') {
+            throw new HttpException(422, 'Hubungkan akun Shopee di Pengaturan terlebih dahulu sebelum mengubah foto logo.');
+        }
+
         $validated = $request->validate([
             'logo_data_url' => ['required', 'string', 'max:700000'],
         ]);
@@ -222,25 +222,29 @@ class ShopeeAuthController extends Controller
             ]);
         }
 
-        $shop = $this->shopResolver->resolve();
         $shop->update(['brand_logo' => $dataUrl]);
 
         return response()->json([
             'message' => 'Foto logo toko berhasil disimpan.',
-            'brand_logo' => $shop->brand_logo,
-            'shop_name' => $shop->shop_name,
+            ...$this->shopResolver->brandPayload($shop),
         ]);
     }
 
     public function destroyLogo(): JsonResponse
     {
         $shop = $this->shopResolver->resolve();
+        if ($shop->status !== 'connected') {
+            throw new HttpException(422, 'Hubungkan akun Shopee di Pengaturan terlebih dahulu sebelum mengubah foto logo.');
+        }
+
         $shop->update(['brand_logo' => null]);
+        $payload = $this->shopResolver->brandPayload($shop->fresh() ?? $shop);
 
         return response()->json([
-            'message' => 'Foto logo dikembalikan ke inisial default.',
-            'brand_logo' => null,
-            'shop_name' => $shop->shop_name,
+            'message' => $payload['shopee_logo_url'] !== null
+                ? 'Foto logo dikembalikan ke logo akun Shopee.'
+                : 'Foto logo dikembalikan ke inisial default.',
+            ...$payload,
         ]);
     }
 }

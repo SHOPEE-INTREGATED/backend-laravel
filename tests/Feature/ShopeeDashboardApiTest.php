@@ -1466,12 +1466,41 @@ class ShopeeDashboardApiTest extends TestCase
             ->assertJsonPath('items.data.0.qty_sold_period', 2);
     }
 
-    public function test_brand_logo_can_be_uploaded_persisted_and_reset(): void
+    public function test_brand_logo_requires_connected_shop_and_syncs_login_preview(): void
     {
         $user = User::query()->firstOrFail();
 
         // 1x1 transparent PNG
         $samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+        // 1. Before Shopee account is connected (demo state), public preview & user endpoint fall back to Shopee Seller
+        $this->getJson('/api/brand-preview')
+            ->assertOk()
+            ->assertJsonPath('is_shopee_connected', false)
+            ->assertJsonPath('brand_logo', null)
+            ->assertJsonPath('shop_name', 'Shopee Seller');
+
+        $this->actingAs($user)
+            ->postJson('/api/shopee/logo', ['logo_data_url' => $samplePng])
+            ->assertStatus(422);
+
+        $this->actingAs($user)
+            ->deleteJson('/api/shopee/logo')
+            ->assertStatus(422);
+
+        // 2. Once a Shopee shop is connected, branding syncs across /api/brand-preview, /api/user, and /api/shopee/logo
+        ShopeeShop::query()->create([
+            'shop_id' => 99881122,
+            'shop_name' => 'Gesi Fresh Live',
+            'region' => 'ID',
+            'status' => 'connected',
+            'is_sandbox' => true,
+            'access_token' => 'tok',
+            'refresh_token' => 'ref',
+            'token_expires_at' => now()->addHours(4),
+            'refresh_token_expires_at' => now()->addDays(20),
+            'auth_expires_at' => now()->addDays(300),
+        ]);
 
         $this->actingAs($user)
             ->postJson('/api/shopee/logo', [
@@ -1484,28 +1513,40 @@ class ShopeeDashboardApiTest extends TestCase
                 'logo_data_url' => $samplePng,
             ])
             ->assertOk()
-            ->assertJsonPath('brand_logo', $samplePng);
+            ->assertJsonPath('is_shopee_connected', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shop_name', 'Gesi Fresh Live');
+
+        $this->getJson('/api/brand-preview')
+            ->assertOk()
+            ->assertJsonPath('is_shopee_connected', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shop_name', 'Gesi Fresh Live');
 
         $this->actingAs($user)
             ->getJson('/api/user')
             ->assertOk()
-            ->assertJsonPath('brand_logo', $samplePng);
+            ->assertJsonPath('is_shopee_connected', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shop_name', 'Gesi Fresh Live');
 
         $this->actingAs($user)
             ->getJson('/api/shopee/logo')
             ->assertOk()
-            ->assertJsonPath('brand_logo', $samplePng);
+            ->assertJsonPath('is_shopee_connected', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shop_name', 'Gesi Fresh Live');
 
         $this->actingAs($user)
             ->deleteJson('/api/shopee/logo')
             ->assertOk()
             ->assertJsonPath('brand_logo', null);
 
-        $this->actingAs($user)
-            ->getJson('/api/user')
+        $this->getJson('/api/brand-preview')
             ->assertOk()
+            ->assertJsonPath('is_shopee_connected', true)
             ->assertJsonPath('brand_logo', null)
-            ->assertJsonPath('shop_name', 'Gesi Fresh');
+            ->assertJsonPath('shop_name', 'Gesi Fresh Live');
     }
 
     public function test_sync_refreshes_connected_shopee_shop_name_and_exposes_it_in_brand_endpoints(): void
@@ -1560,5 +1601,92 @@ class ShopeeDashboardApiTest extends TestCase
             ->getJson('/api/user')
             ->assertOk()
             ->assertJsonPath('shop_name', 'Berkah Sayur Reborn');
+    }
+
+    public function test_sync_pulls_shopee_profile_logo_allows_manual_override_and_resets_to_shopee_logo(): void
+    {
+        $user = User::query()->firstOrFail();
+        $samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+        ShopeeShop::query()->create([
+            'shop_id' => 99445566,
+            'shop_name' => 'Gesi Fresh Live',
+            'region' => 'ID',
+            'status' => 'connected',
+            'is_sandbox' => true,
+            'access_token' => 'live_tok',
+            'refresh_token' => 'live_ref',
+            'token_expires_at' => now()->addHours(3),
+            'refresh_token_expires_at' => now()->addDays(20),
+            'auth_expires_at' => now()->addDays(300),
+        ]);
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        Http::fake([
+            '*/api/v2/product/get_item_list*' => Http::response([
+                'response' => ['item' => [], 'has_next_page' => false],
+            ]),
+            '*/api/v2/shop/get_shop_info*' => Http::response([
+                'response' => ['shop_name' => 'Toko Gesi Official', 'region' => 'ID'],
+            ]),
+            '*/api/v2/shop/get_profile*' => Http::sequence()
+                ->push(['response' => [
+                    'shop_name' => 'Toko Gesi Official',
+                    'shop_logo' => 'https://cf.shopee.co.id/file/shopee-logo-v1',
+                ]])
+                ->push(['response' => [
+                    'shop_name' => 'Toko Gesi Official',
+                    'shop_logo' => 'https://cf.shopee.co.id/file/shopee-logo-v2',
+                ]]),
+        ]);
+
+        // 1. Sync pulls Shopee account logo automatically into Sidebar & Login preview
+        $this->actingAs($user)
+            ->postJson('/api/products/sync')
+            ->assertOk();
+
+        $this->getJson('/api/brand-preview')
+            ->assertOk()
+            ->assertJsonPath('is_shopee_connected', true)
+            ->assertJsonPath('is_custom_logo', false)
+            ->assertJsonPath('shopee_logo_url', 'https://cf.shopee.co.id/file/shopee-logo-v1')
+            ->assertJsonPath('brand_logo', 'https://cf.shopee.co.id/file/shopee-logo-v1')
+            ->assertJsonPath('shop_name', 'Toko Gesi Official');
+
+        // 2. User uploads manual photo override -> both Sidebar & Login preview switch to manual photo
+        $this->actingAs($user)
+            ->postJson('/api/shopee/logo', ['logo_data_url' => $samplePng])
+            ->assertOk()
+            ->assertJsonPath('is_custom_logo', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shopee_logo_url', 'https://cf.shopee.co.id/file/shopee-logo-v1');
+
+        // 3. Subsequent Shopee sync updates shopee_logo_url WITHOUT overwriting manual photo
+        $this->actingAs($user)
+            ->postJson('/api/products/sync')
+            ->assertOk();
+
+        $this->getJson('/api/brand-preview')
+            ->assertOk()
+            ->assertJsonPath('is_custom_logo', true)
+            ->assertJsonPath('brand_logo', $samplePng)
+            ->assertJsonPath('shopee_logo_url', 'https://cf.shopee.co.id/file/shopee-logo-v2');
+
+        // 4. Resetting custom logo restores the synced Shopee account logo automatically
+        $this->actingAs($user)
+            ->deleteJson('/api/shopee/logo')
+            ->assertOk()
+            ->assertJsonPath('is_custom_logo', false)
+            ->assertJsonPath('brand_logo', 'https://cf.shopee.co.id/file/shopee-logo-v2');
+
+        $this->getJson('/api/brand-preview')
+            ->assertOk()
+            ->assertJsonPath('is_custom_logo', false)
+            ->assertJsonPath('brand_logo', 'https://cf.shopee.co.id/file/shopee-logo-v2');
     }
 }

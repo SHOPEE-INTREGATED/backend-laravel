@@ -94,6 +94,11 @@ class ShopeeClient
         return $this->requestShop('GET', $shop, '/api/v2/shop/get_shop_info');
     }
 
+    public function getShopProfile(ShopeeShop $shop): array
+    {
+        return $this->requestShop('GET', $shop, '/api/v2/shop/get_profile');
+    }
+
     public function getOrderList(
         ShopeeShop $shop,
         int $timeFrom,

@@ -12,7 +12,8 @@ use App\Http\Controllers\Api\ShopeeAuthController;
 use App\Http\Controllers\Api\ShopeeWebhookController;
 use Illuminate\Support\Facades\Route;
 
-// Public authentication & Shopee callback/webhook routes
+// Public authentication, storefront branding preview, & Shopee callback/webhook routes
+Route::get('/brand-preview', [ShopeeAuthController::class, 'logo']);
 Route::post('/login', [AuthController::class, 'login']);
 Route::get('/shopee/callback', [ShopeeAuthController::class, 'callback']);
 Route::post('/webhooks/shopee', [ShopeeWebhookController::class, 'handle']);

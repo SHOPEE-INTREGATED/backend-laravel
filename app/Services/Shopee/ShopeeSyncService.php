@@ -43,7 +43,43 @@ class ShopeeSyncService
             // Preserve existing shop metadata if Shopee get_shop_info transiently fails
         }
 
+        try {
+            $profile = $this->client->getShopProfile($shop);
+            $updates = [];
+
+            $profileName = trim((string) ($profile['shop_name'] ?? ''));
+            if ($profileName !== '') {
+                $updates['shop_name'] = $profileName;
+            }
+
+            if (is_array($profile) && array_key_exists('shop_logo', $profile)) {
+                $updates['shopee_logo_url'] = $this->sanitizeShopeeLogoUrl($profile['shop_logo']);
+            }
+
+            if ($updates !== []) {
+                $shop->update($updates);
+            }
+        } catch (Throwable) {
+            // Preserve existing Shopee profile avatar if get_profile transiently fails
+        }
+
         return $shop->fresh() ?? $shop;
+    }
+
+    private function sanitizeShopeeLogoUrl(mixed $url): ?string
+    {
+        if (! is_string($url)) {
+            return null;
+        }
+
+        $trimmed = trim($url);
+        if ($trimmed === '' || strlen($trimmed) > 2048 || filter_var($trimmed, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+
+        $scheme = strtolower((string) parse_url($trimmed, PHP_URL_SCHEME));
+
+        return in_array($scheme, ['https', 'http'], true) ? $trimmed : null;
     }
 
     public function syncProducts(ShopeeShop $shop, bool $refreshProfile = true): int

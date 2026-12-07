@@ -34,12 +34,9 @@ class AuthController extends Controller
             $request->session()->regenerate();
         }
 
-        $shop = $this->shopResolver->resolveOptional();
-
         return response()->json([
             'user' => Auth::guard('web')->user(),
-            'brand_logo' => $shop?->brand_logo,
-            'shop_name' => $shop?->shop_name,
+            ...$this->shopResolver->brandPayload(),
         ]);
     }
 
@@ -57,12 +54,9 @@ class AuthController extends Controller
 
     public function me(Request $request): JsonResponse
     {
-        $shop = $this->shopResolver->resolveOptional();
-
         return response()->json([
             'user' => $request->user(),
-            'brand_logo' => $shop?->brand_logo,
-            'shop_name' => $shop?->shop_name,
+            ...$this->shopResolver->brandPayload(),
         ]);
     }
 }
