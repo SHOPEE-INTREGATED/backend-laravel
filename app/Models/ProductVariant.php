@@ -8,6 +8,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ProductVariant extends Model
 {
+    public const LOW_STOCK_THRESHOLD = 5;
+
     protected $guarded = ['id'];
 
     protected function casts(): array

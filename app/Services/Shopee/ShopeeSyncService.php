@@ -211,7 +211,7 @@ class ShopeeSyncService
                     ],
                     [
                         'product_variant_id' => $variant?->id,
-                        'sku_snapshot' => $item['model_sku'] ?: ($item['item_sku'] ?? $variant?->sku),
+                        'sku_snapshot' => ! empty($item['model_sku']) ? $item['model_sku'] : (! empty($item['item_sku']) ? $item['item_sku'] : $variant?->sku),
                         'item_name_snapshot' => $item['item_name'] ?? 'Item #'.$itemId,
                         'variant_name_snapshot' => $item['model_name'] ?? $variant?->variant_name,
                         'quantity' => $qty,
@@ -302,7 +302,7 @@ class ShopeeSyncService
             $price = $base['price_info'][0] ?? [];
             $stock = $base['stock_info_v2']['summary_info']['total_available_stock'] ?? 0;
 
-            ProductVariant::query()->updateOrCreate(
+            $variant = ProductVariant::query()->updateOrCreate(
                 [
                     'product_id' => $product->id,
                     'shopee_model_id' => 0,
@@ -316,6 +316,8 @@ class ShopeeSyncService
                 ]
             );
 
+            $this->linkUnmatchedOrderItems($shop, $product, $variant);
+
             return;
         }
 
@@ -324,7 +326,7 @@ class ShopeeSyncService
             $price = $model['price_info'][0] ?? [];
             $stock = $model['stock_info_v2']['summary_info']['total_available_stock'] ?? 0;
 
-            ProductVariant::query()->updateOrCreate(
+            $variant = ProductVariant::query()->updateOrCreate(
                 [
                     'product_id' => $product->id,
                     'shopee_model_id' => (int) $model['model_id'],
@@ -337,7 +339,20 @@ class ShopeeSyncService
                     'stock' => (int) $stock,
                 ]
             );
+
+            $this->linkUnmatchedOrderItems($shop, $product, $variant);
         }
+    }
+
+    /** Backfill product_variant_id on previously synced order items once a new Shopee product or model is imported. */
+    private function linkUnmatchedOrderItems(ShopeeShop $shop, Product $product, ProductVariant $variant): void
+    {
+        OrderItem::query()
+            ->whereNull('product_variant_id')
+            ->where('shopee_item_id', $product->shopee_item_id)
+            ->where('shopee_model_id', $variant->shopee_model_id)
+            ->whereHas('order', fn ($q) => $q->where('shopee_shop_id', $shop->id))
+            ->update(['product_variant_id' => $variant->id]);
     }
 
     private function saveEstimatedFinancial(ShopeeShop $shop, Order $order, float $grossSales, float $totalHpp): void

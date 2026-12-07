@@ -24,6 +24,9 @@ class PricingCalculatorController extends Controller
         $shop = $this->shopResolver->resolve();
         $search = trim((string) $request->query('search', ''));
         $statusFilter = strtoupper(trim((string) $request->query('status', 'ALL')));
+        if (! in_array($statusFilter, ['ALL', 'NORMAL', 'UNLIST'], true)) {
+            $statusFilter = 'ALL';
+        }
         $perPage = (int) $request->query('per_page', 10);
         $page = (int) $request->query('page', 1);
 
@@ -74,8 +77,8 @@ class PricingCalculatorController extends Controller
                 'ALL' => $allVariants->count(),
                 'NORMAL' => (int) ($statusCountsRaw['NORMAL'] ?? 0),
                 'UNLIST' => (int) ($statusCountsRaw['UNLIST'] ?? 0),
-                'SOLDOUT' => (int) ($statusCountsRaw['SOLDOUT'] ?? 0),
             ],
+            'low_stock_threshold' => ProductVariant::LOW_STOCK_THRESHOLD,
         ]);
     }
 

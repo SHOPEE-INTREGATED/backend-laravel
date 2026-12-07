@@ -63,7 +63,7 @@ class SalesAnalyticsService
 
         $totalOrders = $orders->count();
         $completedOrders = $orders->where('order_status', 'COMPLETED')->count();
-        $pendingShipment = $orders->whereIn('order_status', ['READY_TO_SHIP', 'PROCESSED'])->count();
+        $pendingShipment = $orders->where('order_status', 'READY_TO_SHIP')->count();
 
         $grossSales = round((float) $orders->sum(fn (Order $o) => $o->financial?->seller_gross_sales ?? $o->total_amount), 2);
         $escrowTotal = round((float) $orders->sum(fn (Order $o) => $o->financial?->escrow_amount ?? 0), 2);

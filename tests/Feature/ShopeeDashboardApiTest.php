@@ -1243,4 +1243,226 @@ class ShopeeDashboardApiTest extends TestCase
 
         $this->assertSame('disconnected', $connectedShop->fresh()->status);
     }
+
+    public function test_dashboard_alerts_sync_with_orders_and_products_low_stock_filters(): void
+    {
+        $user = User::query()->firstOrFail();
+        $demoShop = ShopeeShop::query()->where('status', 'demo')->firstOrFail();
+
+        // Add an older READY_TO_SHIP order from last month so cross-month counts stay synchronized
+        Order::query()->create([
+            'shopee_shop_id' => $demoShop->id,
+            'shopee_order_sn' => '261130OLDREADY01',
+            'order_status' => 'READY_TO_SHIP',
+            'internal_fulfillment_status' => 'UNPROCESSED',
+            'total_amount' => 35000,
+            'order_created_at' => now()->subDays(40),
+        ]);
+
+        // Set exact stock test cases: one low stock (3), one edge threshold (5), one safe (6), one zero
+        $variants = ProductVariant::query()
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $demoShop->id)->where('status', 'NORMAL'))
+            ->take(3)
+            ->get();
+
+        $variants[0]->update(['stock' => 3]);
+        $variants[1]->update(['stock' => ProductVariant::LOW_STOCK_THRESHOLD]);
+        $variants[2]->update(['stock' => ProductVariant::LOW_STOCK_THRESHOLD + 1]);
+
+        $expectedReady = Order::query()
+            ->where('shopee_shop_id', $demoShop->id)
+            ->where('order_status', 'READY_TO_SHIP')
+            ->count();
+        $expectedProcessed = Order::query()
+            ->where('shopee_shop_id', $demoShop->id)
+            ->where('order_status', 'PROCESSED')
+            ->count();
+        $expectedLowStock = ProductVariant::query()
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $demoShop->id))
+            ->whereBetween('stock', [1, ProductVariant::LOW_STOCK_THRESHOLD])
+            ->count();
+        $expectedOutOfStock = ProductVariant::query()
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $demoShop->id))
+            ->where('stock', '<=', 0)
+            ->count();
+
+        $dashboard = $this->actingAs($user)
+            ->getJson('/api/dashboard')
+            ->assertOk()
+            ->assertJsonPath('alerts.ready_to_ship_count', $expectedReady)
+            ->assertJsonPath('alerts.processed_orders_count', $expectedProcessed)
+            ->assertJsonPath('alerts.low_stock_threshold', 5)
+            ->assertJsonPath('alerts.low_stock_count', $expectedLowStock)
+            ->assertJsonPath('alerts.out_of_stock_count', $expectedOutOfStock);
+
+        $this->assertGreaterThanOrEqual(2, $dashboard->json('alerts.low_stock_count'));
+        $this->assertGreaterThanOrEqual(1, $dashboard->json('alerts.out_of_stock_count'));
+
+        // Orders READY_TO_SHIP total matches dashboard alerts.ready_to_ship_count exactly
+        $this->actingAs($user)
+            ->getJson('/api/orders?order_status=READY_TO_SHIP')
+            ->assertOk()
+            ->assertJsonPath('orders.total', $expectedReady)
+            ->assertJsonPath('status_counts.READY_TO_SHIP', $expectedReady);
+
+        // Products LOW_STOCK filter returns only 1..5 items (never 0 or > 5), and status_counts has 3 Shopee listing options
+        $lowRes = $this->actingAs($user)
+            ->getJson('/api/products?stock_status=LOW_STOCK&per_page=50')
+            ->assertOk()
+            ->assertJsonPath('low_stock_threshold', 5)
+            ->assertJsonPath('stock_counts.LOW_STOCK', $expectedLowStock)
+            ->assertJsonPath('stock_counts.OUT_OF_STOCK', $expectedOutOfStock)
+            ->assertJsonPath('items.total', $expectedLowStock)
+            ->assertJsonMissingPath('status_counts.SOLDOUT')
+            ->assertJsonStructure([
+                'status_counts' => ['ALL', 'NORMAL', 'UNLIST'],
+            ]);
+
+        foreach ($lowRes->json('items.data') as $row) {
+            $this->assertGreaterThanOrEqual(1, $row['stock']);
+            $this->assertLessThanOrEqual(5, $row['stock']);
+        }
+
+        // Active 0-stock items stay NORMAL listing status so NORMAL + OUT_OF_STOCK never collides
+        $variants[0]->load('product');
+        $this->actingAs($user)
+            ->patchJson("/api/variants/{$variants[0]->id}/stock", ['stock' => 0])
+            ->assertOk()
+            ->assertJsonPath('variant.stock', 0);
+        $this->assertSame('NORMAL', $variants[0]->product->fresh()->status);
+
+        $this->actingAs($user)
+            ->getJson('/api/products?status=NORMAL&stock_status=OUT_OF_STOCK&per_page=50')
+            ->assertOk()
+            ->assertJsonPath('items.total', $expectedOutOfStock + 1);
+
+        $this->actingAs($user)
+            ->patchJson("/api/variants/{$variants[0]->id}/stock", ['stock' => 4])
+            ->assertOk()
+            ->assertJsonPath('variant.stock', 4);
+        $this->assertSame('NORMAL', $variants[0]->product->fresh()->status);
+
+        // Custom date range & single-date filtering work on Dashboard and reject reversed dates (422)
+        $targetDate = now('Asia/Jakarta')->subDays(2)->toDateString();
+        $singleDayDash = $this->actingAs($user)
+            ->getJson("/api/dashboard?granularity=day&from={$targetDate}&to={$targetDate}")
+            ->assertOk()
+            ->assertJsonPath('period.from', $targetDate)
+            ->assertJsonPath('period.to', $targetDate)
+            ->assertJsonPath('period.days', 1)
+            ->assertJsonPath('period.is_custom', true)
+            ->assertJsonPath('period_summary.period.from', $targetDate)
+            ->assertJsonPath('period_summary.period.to', $targetDate);
+        $this->assertGreaterThan(0, (int) $singleDayDash->json('period_summary.total_orders'));
+
+        $fromDate = now('Asia/Jakarta')->subDays(5)->toDateString();
+        $toDate = now('Asia/Jakarta')->subDays(3)->toDateString();
+        $this->actingAs($user)
+            ->getJson("/api/dashboard?granularity=day&from={$toDate}&to={$fromDate}")
+            ->assertStatus(422);
+    }
+
+    public function test_sync_products_backfills_unlinked_order_items_for_newly_added_shopee_products(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        ShopeeShop::query()->where('status', 'connected')->update(['status' => 'demo']);
+
+        $connectedShop = ShopeeShop::query()->create([
+            'shop_id' => 665544,
+            'shop_name' => 'Gesi Fresh Backfill Test',
+            'region' => 'ID',
+            'status' => 'connected',
+            'access_token' => 'live_tok',
+            'refresh_token' => 'live_ref',
+            'token_expires_at' => now()->addHours(2),
+            'refresh_token_expires_at' => now()->addDays(20),
+        ]);
+
+        // 1. Order arrives via webhook BEFORE syncProducts imports item 991001
+        $syncService = app(\App\Services\Shopee\ShopeeSyncService::class);
+        $order = $syncService->upsertOrderFromDetail($connectedShop, [
+            'order_sn' => '261207NEWITEM01',
+            'order_status' => 'READY_TO_SHIP',
+            'total_amount' => 70000,
+            'create_time' => now('Asia/Jakarta')->timestamp,
+            'item_list' => [[
+                'item_id' => 991001,
+                'model_id' => 0,
+                'item_sku' => 'GF-MELON-NEW',
+                'item_name' => 'Melon Madu Baru',
+                'model_quantity_purchased' => 2,
+                'model_original_price' => 35000,
+                'model_discounted_price' => 35000,
+            ]],
+        ]);
+
+        $orderItem = $order->items()->firstOrFail();
+        $this->assertNull($orderItem->product_variant_id);
+
+        // 2. syncProducts subsequently runs and pulls item 991001
+        Http::fake([
+            '*/api/v2/product/get_item_list*' => Http::sequence()
+                ->push([
+                    'response' => [
+                        'item' => [['item_id' => 991001]],
+                        'has_next_page' => false,
+                    ],
+                ])
+                ->push([
+                    'response' => [
+                        'item' => [],
+                        'has_next_page' => false,
+                    ],
+                ]),
+            '*/api/v2/product/get_item_base_info*' => Http::response([
+                'response' => [
+                    'item_list' => [[
+                        'item_id' => 991001,
+                        'item_name' => 'Melon Madu Baru',
+                        'item_sku' => 'GF-MELON-NEW',
+                        'item_status' => 'NORMAL',
+                        'has_model' => false,
+                        'price_info' => [['original_price' => 35000, 'current_price' => 35000]],
+                        'stock_info_v2' => ['summary_info' => ['total_available_stock' => 14]],
+                    ]],
+                ],
+            ]),
+            '*/api/v2/product/get_item_extra_info*' => Http::response([
+                'response' => [
+                    'item_list' => [[
+                        'item_id' => 991001,
+                        'sale' => 2,
+                        'views' => 25,
+                        'likes' => 4,
+                        'rating_star' => 5.0,
+                    ]],
+                ],
+            ]),
+        ]);
+
+        $this->actingAs($user)
+            ->postJson('/api/products/sync')
+            ->assertOk()
+            ->assertJsonPath('synced_count', 1);
+
+        $variant = ProductVariant::query()
+            ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $connectedShop->id)->where('shopee_item_id', 991001))
+            ->firstOrFail();
+
+        $this->assertSame($variant->id, $orderItem->fresh()->product_variant_id);
+
+        // 3. Newly synced variant now reflects the 2 sold pcs from that earlier webhook order
+        $this->actingAs($user)
+            ->getJson('/api/products?search=Melon%20Madu%20Baru&days=30')
+            ->assertOk()
+            ->assertJsonPath('items.total', 1)
+            ->assertJsonPath('items.data.0.qty_sold_period', 2);
+    }
 }

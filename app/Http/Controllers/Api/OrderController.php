@@ -31,7 +31,7 @@ class OrderController extends Controller
         $fulfillment = trim((string) $request->query('internal_fulfillment_status', ''));
         $search = mb_strtolower(trim((string) $request->query('search', '')));
 
-        $orders = Order::query()
+        $query = Order::query()
             ->with(['items', 'financial'])
             ->where('shopee_shop_id', $shop->id)
             ->when($status !== '' && $status !== 'ALL', fn ($q) => $q->where('order_status', $status))
@@ -45,7 +45,14 @@ class OrderController extends Controller
                 });
             })
             ->orderByDesc('order_created_at')
-            ->paginate(20);
+            ->orderByDesc('id');
+
+        $perPage = 20;
+        $totalOrders = (clone $query)->count();
+        $lastPage = max(1, (int) ceil($totalOrders / $perPage));
+        $safePage = min(max(1, (int) $request->query('page', 1)), $lastPage);
+
+        $orders = $query->paginate($perPage, ['*'], 'page', $safePage);
 
         $counts = Order::query()
             ->where('shopee_shop_id', $shop->id)

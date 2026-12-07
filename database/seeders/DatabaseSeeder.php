@@ -82,7 +82,6 @@ class DatabaseSeeder extends Seeder
         $weightedPool = [];
 
         foreach ($catalog as $idx => $item) {
-            $isSoldOut = $item['stock'] === 0;
             $price = $item['price'];
 
             // Dummy HPP estimation (~62-68% of price) + fresh packaging cost
@@ -98,7 +97,7 @@ class DatabaseSeeder extends Seeder
                     'item_name' => $item['name'],
                     'item_sku' => $item['sku'],
                     'category_id' => 100630,
-                    'status' => $isSoldOut ? 'SOLDOUT' : 'NORMAL',
+                    'status' => 'NORMAL',
                     'has_model' => false,
                     'total_sold_shopee' => $item['sold'],
                     'views' => max(80, $item['sold'] * 14 + 90),

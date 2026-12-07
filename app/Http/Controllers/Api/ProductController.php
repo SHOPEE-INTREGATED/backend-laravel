@@ -34,17 +34,45 @@ class ProductController extends Controller
         $sort = $request->query('sort') === 'desc' ? 'desc' : 'asc';
         $search = trim((string) $request->query('search', ''));
         $statusFilter = strtoupper(trim((string) $request->query('status', 'ALL')));
+        if (! in_array($statusFilter, ['ALL', 'NORMAL', 'UNLIST'], true)) {
+            $statusFilter = 'ALL';
+        }
+        $stockStatus = strtoupper(trim((string) $request->query('stock_status', 'ALL')));
 
-        $statusCountsRaw = Product::query()
-            ->where('shopee_shop_id', $shop->id)
-            ->selectRaw('status, COUNT(*) as total')
-            ->groupBy('status')
-            ->pluck('total', 'status');
+        if (! in_array($stockStatus, ['ALL', 'LOW_STOCK', 'OUT_OF_STOCK', 'AVAILABLE'], true)) {
+            $stockStatus = 'ALL';
+        }
+
+        $allRanking = collect($this->analytics->productRanking($shop, $range['from'], $range['to'], $sort));
+
+        $statusCountsRaw = $allRanking
+            ->groupBy(fn (array $row): string => (string) ($row['product_status'] ?? 'NORMAL'))
+            ->map->count();
+
+        $statusScopedRanking = $allRanking
+            ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($c) => $c->filter(
+                fn (array $row): bool => ($row['product_status'] ?? 'NORMAL') === $statusFilter
+            ));
+
+        $stockCounts = [
+            'ALL' => $statusScopedRanking->count(),
+            'LOW_STOCK' => $statusScopedRanking->filter(fn (array $row): bool => $this->matchesStockStatus((int) $row['stock'], 'LOW_STOCK'))->count(),
+            'OUT_OF_STOCK' => $statusScopedRanking->filter(fn (array $row): bool => $this->matchesStockStatus((int) $row['stock'], 'OUT_OF_STOCK'))->count(),
+            'AVAILABLE' => $statusScopedRanking->filter(fn (array $row): bool => $this->matchesStockStatus((int) $row['stock'], 'AVAILABLE'))->count(),
+        ];
 
         $products = Product::query()
             ->with(['variants.hppHistories' => fn ($q) => $q->latest('created_at')->limit(5)])
             ->where('shopee_shop_id', $shop->id)
             ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($q) => $q->where('status', $statusFilter))
+            ->when($stockStatus !== 'ALL', fn ($q) => $q->whereHas('variants', function ($variantQuery) use ($stockStatus): void {
+                match ($stockStatus) {
+                    'LOW_STOCK' => $variantQuery->whereBetween('stock', [1, ProductVariant::LOW_STOCK_THRESHOLD]),
+                    'OUT_OF_STOCK' => $variantQuery->where('stock', '<=', 0),
+                    'AVAILABLE' => $variantQuery->where('stock', '>', ProductVariant::LOW_STOCK_THRESHOLD),
+                    default => null,
+                };
+            }))
             ->when($search !== '', function ($q) use ($search): void {
                 $pattern = '%'.mb_strtolower($search).'%';
                 $q->where(function ($inner) use ($pattern): void {
@@ -56,9 +84,13 @@ class ProductController extends Controller
             ->orderBy('item_name')
             ->get();
 
-        $ranking = collect($this->analytics->productRanking($shop, $range['from'], $range['to'], $sort))
-            ->when($statusFilter !== '' && $statusFilter !== 'ALL', fn ($c) => $c->filter(fn ($row) => ($row['product_status'] ?? 'NORMAL') === $statusFilter))
-            ->when($search !== '', fn ($c) => $c->filter(fn ($row) => stripos($row['item_name'].' '.$row['sku'].' '.$row['variant_name'], $search) !== false))
+        $ranking = $statusScopedRanking
+            ->when($stockStatus !== 'ALL', fn ($c) => $c->filter(
+                fn (array $row): bool => $this->matchesStockStatus((int) $row['stock'], $stockStatus)
+            ))
+            ->when($search !== '', fn ($c) => $c->filter(
+                fn (array $row): bool => stripos($row['item_name'].' '.$row['sku'].' '.$row['variant_name'], $search) !== false
+            ))
             ->values();
 
         $perPage = (int) $request->query('per_page', 10);
@@ -69,11 +101,12 @@ class ProductController extends Controller
             'ranking' => $ranking,
             'items' => CollectionPaginator::paginate($ranking, $perPage, $page),
             'status_counts' => [
-                'ALL' => (int) $statusCountsRaw->sum(),
+                'ALL' => $allRanking->count(),
                 'NORMAL' => (int) ($statusCountsRaw['NORMAL'] ?? 0),
                 'UNLIST' => (int) ($statusCountsRaw['UNLIST'] ?? 0),
-                'SOLDOUT' => (int) ($statusCountsRaw['SOLDOUT'] ?? 0),
             ],
+            'stock_counts' => $stockCounts,
+            'low_stock_threshold' => ProductVariant::LOW_STOCK_THRESHOLD,
             'period_days' => $range['days'],
             'period' => [
                 'from' => $range['from']->toDateString(),
@@ -258,6 +291,16 @@ class ProductController extends Controller
         }
 
         return true;
+    }
+
+    private function matchesStockStatus(int $stock, string $stockStatus): bool
+    {
+        return match ($stockStatus) {
+            'LOW_STOCK' => $stock >= 1 && $stock <= ProductVariant::LOW_STOCK_THRESHOLD,
+            'OUT_OF_STOCK' => $stock <= 0,
+            'AVAILABLE' => $stock > ProductVariant::LOW_STOCK_THRESHOLD,
+            default => true,
+        };
     }
 
     private function persistHppFields(

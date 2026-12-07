@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\FeeDriftAlert;
+use App\Models\Order;
 use App\Models\ProductVariant;
 use App\Services\Analytics\SalesAnalyticsService;
 use App\Services\Shopee\ActiveShopResolver;
@@ -25,19 +26,15 @@ class DashboardController extends Controller
             ? (string) $request->query('granularity')
             : 'day';
 
-        $days = match ($granularity) {
+        $defaultDays = match ($granularity) {
             'month' => 180,
             'week' => 84,
             default => 30,
         };
 
-        $to = $request->query('to')
-            ? Carbon::parse((string) $request->query('to'), 'Asia/Jakarta')
-            : Carbon::now('Asia/Jakarta');
-        $from = $request->query('from')
-            ? Carbon::parse((string) $request->query('from'), 'Asia/Jakarta')
-            : $to->copy()->subDays($days - 1);
-
+        $range = $this->analytics->resolveDateRange($request, $defaultDays, 365);
+        $from = $range['from'];
+        $to = $range['to'];
         $today = Carbon::now('Asia/Jakarta');
 
         return response()->json([
@@ -53,6 +50,12 @@ class DashboardController extends Controller
             'kpi_today' => $this->analytics->summary($shop, $today->copy(), $today->copy()),
             'kpi_week' => $this->analytics->summary($shop, $today->copy()->startOfWeek(Carbon::MONDAY), $today->copy()),
             'kpi_month' => $this->analytics->summary($shop, $today->copy()->startOfMonth(), $today->copy()),
+            'period' => [
+                'from' => $from->toDateString(),
+                'to' => $to->toDateString(),
+                'days' => $range['days'],
+                'is_custom' => $range['is_custom'],
+            ],
             'period_summary' => $this->analytics->summary($shop, $from, $to),
             'sales_trend' => $this->analytics->salesTrend($shop, $granularity, $from, $to),
             'pending_drift_alert' => FeeDriftAlert::query()
@@ -62,9 +65,22 @@ class DashboardController extends Controller
                 ->latest('detected_at')
                 ->first(),
             'alerts' => [
+                'ready_to_ship_count' => Order::query()
+                    ->where('shopee_shop_id', $shop->id)
+                    ->where('order_status', 'READY_TO_SHIP')
+                    ->count(),
+                'processed_orders_count' => Order::query()
+                    ->where('shopee_shop_id', $shop->id)
+                    ->where('order_status', 'PROCESSED')
+                    ->count(),
+                'low_stock_threshold' => ProductVariant::LOW_STOCK_THRESHOLD,
                 'low_stock_count' => ProductVariant::query()
                     ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
-                    ->where('stock', '<=', 15)
+                    ->whereBetween('stock', [1, ProductVariant::LOW_STOCK_THRESHOLD])
+                    ->count(),
+                'out_of_stock_count' => ProductVariant::query()
+                    ->whereHas('product', fn ($q) => $q->where('shopee_shop_id', $shop->id))
+                    ->where('stock', '<=', 0)
                     ->count(),
             ],
         ]);

@@ -55,9 +55,9 @@ class GesiFreshCatalogSeeder
             ['Telur Ayam Negeri Premium Fresh Grosir 1 Kg', 15500, 53, 5.0, 45, false, 4],
             ['Telur Omega 3 EGG isi 10 butir (KHUSUS INSTAN)', 44865, 56, 4.4, 22, false, 4],
             ['Tahu Putih Kedelai Asli', 10985, 32, 5.0, 28, false, 3],
-            ['Ayam ungkep Bumbu lengkuas isi 4-5 potong | Khusus Instan', 47999, 36, 4.8, 15, false, 3],
-            ['Lele Marinasi isi 5 potong | Khusus Instan', 37985, 32, 5.0, 18, false, 3],
-            ['Ikan Nila Marinasi isi 4 potong | Khusus Instan', 39999, 32, 5.0, 15, false, 3],
+            ['Ayam ungkep Bumbu lengkuas isi 4-5 potong | Khusus Instan', 47999, 36, 4.8, 3, false, 3],
+            ['Lele Marinasi isi 5 potong | Khusus Instan', 37985, 32, 5.0, 5, false, 3],
+            ['Ikan Nila Marinasi isi 4 potong | Khusus Instan', 39999, 32, 5.0, 4, false, 3],
 
             // 31-35: Sayur, Bumbu, & Item Terjual Sedikit / 0 Terjual
             ['Brokoli Hijau Kualitas Premium Hasil Dari Petani', 18659, 93, 4.8, 30, false, 5],
