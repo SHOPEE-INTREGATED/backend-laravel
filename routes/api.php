@@ -65,4 +65,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/shopee/status', [ShopeeAuthController::class, 'status']);
     Route::get('/shopee/auth-url', [ShopeeAuthController::class, 'authUrl']);
     Route::post('/shopee/refresh-token', [ShopeeAuthController::class, 'refreshToken']);
+    Route::get('/shopee/logo', [ShopeeAuthController::class, 'logo']);
+    Route::post('/shopee/logo', [ShopeeAuthController::class, 'updateLogo']);
+    Route::delete('/shopee/logo', [ShopeeAuthController::class, 'destroyLogo']);
 });

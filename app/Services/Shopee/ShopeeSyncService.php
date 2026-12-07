@@ -22,7 +22,31 @@ class ShopeeSyncService
         private readonly FeeDriftDetectorService $feeDriftDetector,
     ) {}
 
-    public function syncProducts(ShopeeShop $shop): int
+    public function syncShopProfile(ShopeeShop $shop): ShopeeShop
+    {
+        if ($shop->status !== 'connected' || ! $this->client->isConfigured()) {
+            return $shop;
+        }
+
+        try {
+            $info = $this->client->getShopInfo($shop);
+            $nextName = trim((string) ($info['shop_name'] ?? ''));
+
+            if ($nextName !== '' || ! empty($info)) {
+                $shop->update([
+                    'shop_name' => $nextName !== '' ? $nextName : $shop->shop_name,
+                    'region' => $info['region'] ?? $shop->region ?? 'ID',
+                    'raw_shop_info' => ! empty($info) ? $info : $shop->raw_shop_info,
+                ]);
+            }
+        } catch (Throwable) {
+            // Preserve existing shop metadata if Shopee get_shop_info transiently fails
+        }
+
+        return $shop->fresh() ?? $shop;
+    }
+
+    public function syncProducts(ShopeeShop $shop, bool $refreshProfile = true): int
     {
         $log = SyncLog::query()->create([
             'shopee_shop_id' => $shop->id,
@@ -83,6 +107,9 @@ class ShopeeSyncService
                 } while ($hasNext);
             }
 
+            if ($refreshProfile) {
+                $this->syncShopProfile($shop);
+            }
             $shop->update(['last_synced_at' => now()]);
             $log->update(['status' => 'success', 'records_synced' => $synced, 'finished_at' => now()]);
 
@@ -144,6 +171,7 @@ class ShopeeSyncService
             }
 
             $this->feeDriftDetector->evaluate($shop);
+            $this->syncShopProfile($shop);
             $shop->update(['last_synced_at' => now()]);
             $log->update(['status' => 'success', 'records_synced' => $synced, 'finished_at' => now()]);
 

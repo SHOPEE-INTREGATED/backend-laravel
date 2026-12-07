@@ -14,6 +14,7 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
@@ -103,16 +104,7 @@ class ShopeeAuthController extends Controller
             ]
         );
 
-        try {
-            $info = $this->shopeeClient->getShopInfo($shop);
-            $shop->update([
-                'shop_name' => $info['shop_name'] ?? $shop->shop_name,
-                'region' => $info['region'] ?? 'ID',
-                'raw_shop_info' => $info,
-            ]);
-        } catch (\Throwable) {
-            // Keep basic shop record even if get_shop_info transiently fails
-        }
+        $shop = $this->syncService->syncShopProfile($shop);
 
         $this->ensureDefaultFeeConfig($shop);
 
@@ -120,7 +112,7 @@ class ShopeeAuthController extends Controller
         $syncedOrders = 0;
         $syncWarning = false;
         try {
-            $syncedCount = $this->syncService->syncProducts($shop);
+            $syncedCount = $this->syncService->syncProducts($shop, false);
         } catch (Throwable) {
             $syncWarning = true;
         }
@@ -174,6 +166,7 @@ class ShopeeAuthController extends Controller
 
         try {
             $updated = $this->shopeeClient->refreshAccessToken($shop);
+            $updated = $this->syncService->syncShopProfile($updated);
         } catch (RuntimeException $e) {
             throw new HttpException(422, $e->getMessage(), $e);
         }
@@ -181,6 +174,73 @@ class ShopeeAuthController extends Controller
         return response()->json([
             'message' => 'Token Shopee berhasil diperbarui.',
             'token_expires_at' => $updated->token_expires_at,
+            'shop_name' => $updated->shop_name,
+        ]);
+    }
+
+    public function logo(): JsonResponse
+    {
+        $shop = $this->shopResolver->resolveOptional();
+
+        return response()->json([
+            'brand_logo' => $shop?->brand_logo,
+            'shop_name' => $shop?->shop_name,
+        ]);
+    }
+
+    public function updateLogo(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'logo_data_url' => ['required', 'string', 'max:700000'],
+        ]);
+
+        $dataUrl = trim((string) $validated['logo_data_url']);
+        if (! preg_match('/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+\/=]+)$/', $dataUrl, $matches)) {
+            throw ValidationException::withMessages([
+                'logo_data_url' => ['Format foto logo harus berupa gambar PNG, JPG, atau WebP yang valid.'],
+            ]);
+        }
+
+        $binary = base64_decode($matches[2], true);
+        if ($binary === false || $binary === '' || strlen($binary) > 512 * 1024) {
+            throw ValidationException::withMessages([
+                'logo_data_url' => ['Ukuran foto logo maksimal 512 KB setelah dioptimalkan.'],
+            ]);
+        }
+
+        $imageInfo = @getimagesizefromstring($binary);
+        if (
+            $imageInfo === false ||
+            ($imageInfo['mime'] ?? null) !== 'image/'.$matches[1] ||
+            ($imageInfo[0] ?? 0) <= 0 ||
+            ($imageInfo[1] ?? 0) <= 0 ||
+            $imageInfo[0] > 1024 ||
+            $imageInfo[1] > 1024
+        ) {
+            throw ValidationException::withMessages([
+                'logo_data_url' => ['File foto logo tidak valid atau melebihi resolusi maksimum 1024x1024 px.'],
+            ]);
+        }
+
+        $shop = $this->shopResolver->resolve();
+        $shop->update(['brand_logo' => $dataUrl]);
+
+        return response()->json([
+            'message' => 'Foto logo toko berhasil disimpan.',
+            'brand_logo' => $shop->brand_logo,
+            'shop_name' => $shop->shop_name,
+        ]);
+    }
+
+    public function destroyLogo(): JsonResponse
+    {
+        $shop = $this->shopResolver->resolve();
+        $shop->update(['brand_logo' => null]);
+
+        return response()->json([
+            'message' => 'Foto logo dikembalikan ke inisial default.',
+            'brand_logo' => null,
+            'shop_name' => $shop->shop_name,
         ]);
     }
 }

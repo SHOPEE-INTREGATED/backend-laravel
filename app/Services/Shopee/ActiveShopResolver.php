@@ -7,7 +7,7 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class ActiveShopResolver
 {
-    public function resolve(): ShopeeShop
+    public function resolveOptional(): ?ShopeeShop
     {
         $connected = ShopeeShop::query()
             ->where('status', 'connected')
@@ -18,11 +18,16 @@ class ActiveShopResolver
             return $connected;
         }
 
-        $any = ShopeeShop::query()->latest('id')->first();
-        if (! $any) {
+        return ShopeeShop::query()->latest('id')->first();
+    }
+
+    public function resolve(): ShopeeShop
+    {
+        $shop = $this->resolveOptional();
+        if (! $shop) {
             throw new HttpException(422, 'Belum ada data toko Shopee. Hubungkan toko atau jalankan seeder terlebih dahulu.');
         }
 
-        return $any;
+        return $shop;
     }
 }

@@ -1465,4 +1465,100 @@ class ShopeeDashboardApiTest extends TestCase
             ->assertJsonPath('items.total', 1)
             ->assertJsonPath('items.data.0.qty_sold_period', 2);
     }
+
+    public function test_brand_logo_can_be_uploaded_persisted_and_reset(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        // 1x1 transparent PNG
+        $samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+        $this->actingAs($user)
+            ->postJson('/api/shopee/logo', [
+                'logo_data_url' => 'data:image/svg+xml;base64,PHN2Zy8+',
+            ])
+            ->assertStatus(422);
+
+        $this->actingAs($user)
+            ->postJson('/api/shopee/logo', [
+                'logo_data_url' => $samplePng,
+            ])
+            ->assertOk()
+            ->assertJsonPath('brand_logo', $samplePng);
+
+        $this->actingAs($user)
+            ->getJson('/api/user')
+            ->assertOk()
+            ->assertJsonPath('brand_logo', $samplePng);
+
+        $this->actingAs($user)
+            ->getJson('/api/shopee/logo')
+            ->assertOk()
+            ->assertJsonPath('brand_logo', $samplePng);
+
+        $this->actingAs($user)
+            ->deleteJson('/api/shopee/logo')
+            ->assertOk()
+            ->assertJsonPath('brand_logo', null);
+
+        $this->actingAs($user)
+            ->getJson('/api/user')
+            ->assertOk()
+            ->assertJsonPath('brand_logo', null)
+            ->assertJsonPath('shop_name', 'Gesi Fresh');
+    }
+
+    public function test_sync_refreshes_connected_shopee_shop_name_and_exposes_it_in_brand_endpoints(): void
+    {
+        $user = User::query()->firstOrFail();
+
+        ShopeeShop::query()->create([
+            'shop_id' => 99220033,
+            'shop_name' => 'Gesi Lama',
+            'region' => 'ID',
+            'status' => 'connected',
+            'is_sandbox' => true,
+            'access_token' => 'live_tok',
+            'refresh_token' => 'live_ref',
+            'token_expires_at' => now()->addHours(3),
+            'refresh_token_expires_at' => now()->addDays(20),
+            'auth_expires_at' => now()->addDays(300),
+        ]);
+
+        config([
+            'shopee.partner_id' => '998877',
+            'shopee.partner_key' => 'test_partner_key_123',
+            'shopee.api_base_url' => 'https://partner.test-stable.shopeemobile.com',
+        ]);
+
+        Http::fake([
+            '*/api/v2/product/get_item_list*' => Http::response([
+                'response' => ['item' => [], 'has_next_page' => false],
+            ]),
+            '*/api/v2/order/get_order_list*' => Http::response([
+                'response' => ['order_list' => [], 'more' => false],
+            ]),
+            '*/api/v2/shop/get_shop_info*' => Http::sequence()
+                ->push(['response' => ['shop_name' => 'Berkah Buah Baru', 'region' => 'ID']])
+                ->push(['response' => ['shop_name' => 'Berkah Sayur Reborn', 'region' => 'ID']]),
+        ]);
+
+        $this->actingAs($user)
+            ->postJson('/api/products/sync')
+            ->assertOk();
+
+        $this->actingAs($user)
+            ->getJson('/api/shopee/logo')
+            ->assertOk()
+            ->assertJsonPath('shop_name', 'Berkah Buah Baru');
+
+        $this->actingAs($user)
+            ->postJson('/api/orders/sync', ['days' => 15])
+            ->assertOk();
+
+        $this->actingAs($user)
+            ->getJson('/api/user')
+            ->assertOk()
+            ->assertJsonPath('shop_name', 'Berkah Sayur Reborn');
+    }
 }
