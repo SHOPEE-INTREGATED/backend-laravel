@@ -31,12 +31,14 @@ class AuthController extends Controller
     public function setupStatus(): JsonResponse
     {
         return response()->json([
-            'needs_setup' => ! User::query()->exists(),
+            'needs_setup' => app()->environment('local', 'testing') && ! User::query()->exists(),
         ]);
     }
 
     public function setupOwner(Request $request): JsonResponse
     {
+        abort_unless(app()->environment('local', 'testing'), 403, 'Aktivasi pemilik dilakukan melalui konsol server.');
+
         if (User::query()->exists()) {
             throw new HttpException(403, 'Akun pemilik sudah aktif. Pendaftaran awal dikunci.');
         }

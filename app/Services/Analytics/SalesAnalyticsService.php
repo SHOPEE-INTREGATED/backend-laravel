@@ -11,7 +11,6 @@ use App\Models\ShopeeShop;
 use App\Models\ShopFeeConfig;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Collection;
 
 class SalesAnalyticsService
 {
@@ -73,7 +72,8 @@ class SalesAnalyticsService
 
         $expenses = (float) OperationalExpense::query()
             ->where('shopee_shop_id', $shop->id)
-            ->whereBetween('expense_date', [$from->toDateString(), $to->toDateString()])
+            ->where('expense_date', '>=', $from->toDateString())
+            ->where('expense_date', '<', $to->copy()->addDay()->toDateString())
             ->sum('amount');
 
         $netProfit = round($grossProfit - $expenses, 2);
@@ -110,7 +110,8 @@ class SalesAnalyticsService
 
         $expensesByBucket = OperationalExpense::query()
             ->where('shopee_shop_id', $shop->id)
-            ->whereBetween('expense_date', [$from->toDateString(), $to->toDateString()])
+            ->where('expense_date', '>=', $from->toDateString())
+            ->where('expense_date', '<', $to->copy()->addDay()->toDateString())
             ->get()
             ->groupBy(fn (OperationalExpense $e) => $this->bucketKey($e->expense_date->copy(), $granularity));
 
@@ -121,8 +122,9 @@ class SalesAnalyticsService
         });
 
         $series = [];
-        foreach ($grouped as $bucket => $bucketOrders) {
-            /** @var Collection<int, Order> $bucketOrders */
+        $buckets = $grouped->keys()->merge($expensesByBucket->keys())->unique()->sort();
+        foreach ($buckets as $bucket) {
+            $bucketOrders = $grouped->get($bucket, collect());
             $sales = round((float) $bucketOrders->sum(fn (Order $o) => $o->financial?->seller_gross_sales ?? $o->total_amount), 2);
             $grossProfit = round((float) $bucketOrders->sum(fn (Order $o) => $o->financial?->gross_profit ?? 0), 2);
             $expenseAmount = round((float) ($expensesByBucket->get($bucket)?->sum('amount') ?? 0), 2);

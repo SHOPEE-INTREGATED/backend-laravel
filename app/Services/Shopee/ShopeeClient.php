@@ -242,7 +242,12 @@ class ShopeeClient
             throw new RuntimeException('Gagal mengunduh PDF resi Shopee: HTTP '.$response->status());
         }
 
-        return $response->body();
+        $pdf = $response->body();
+        if (! str_starts_with($pdf, '%PDF-') || ! str_ends_with(rtrim($pdf), '%%EOF')) {
+            throw new RuntimeException('Shopee belum mengembalikan dokumen PDF resi yang lengkap.');
+        }
+
+        return $pdf;
     }
 
     private function postPublic(string $path, array $body): array

@@ -19,7 +19,6 @@ Route::post('/setup/owner', [AuthController::class, 'setupOwner'])->middleware('
 Route::post('/login', [AuthController::class, 'login']);
 Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:5,1');
 Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:10,1');
-Route::get('/shopee/callback', [ShopeeAuthController::class, 'callback']);
 Route::post('/webhooks/shopee', [ShopeeWebhookController::class, 'handle']);
 
 Route::middleware('auth:sanctum')->group(function (): void {
@@ -69,7 +68,6 @@ Route::middleware('auth:sanctum')->group(function (): void {
 
     // Shopee Shop OAuth & Connection Status
     Route::get('/shopee/status', [ShopeeAuthController::class, 'status']);
-    Route::get('/shopee/auth-url', [ShopeeAuthController::class, 'authUrl']);
     Route::post('/shopee/refresh-token', [ShopeeAuthController::class, 'refreshToken']);
     Route::get('/shopee/logo', [ShopeeAuthController::class, 'logo']);
     Route::post('/shopee/logo', [ShopeeAuthController::class, 'updateLogo']);

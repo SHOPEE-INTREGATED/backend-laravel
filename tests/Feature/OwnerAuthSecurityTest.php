@@ -16,6 +16,14 @@ class OwnerAuthSecurityTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_public_setup_is_closed_on_a_new_production_installation(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+        $this->getJson('/api/setup/status')->assertJsonPath('needs_setup', false);
+        $this->postJson('/api/setup/owner', [])->assertForbidden();
+        $this->assertDatabaseCount('users', 0);
+    }
+
     public function test_first_time_owner_setup_creates_single_owner_and_locks_permanently(): void
     {
         $this->getJson('/api/setup/status')

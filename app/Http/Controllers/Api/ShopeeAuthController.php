@@ -14,6 +14,8 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -61,17 +63,23 @@ class ShopeeAuthController extends Controller
         ]);
     }
 
-    public function authUrl(): JsonResponse
+    public function authUrl(Request $request): JsonResponse
     {
         try {
-            $authUrl = $this->shopeeClient->buildAuthUrl();
+            $state = Str::random(64);
+            $redirectUri = url()->query((string) config('shopee.redirect_uri'), ['state' => $state]);
+            $authUrl = $this->shopeeClient->buildAuthUrl($redirectUri);
         } catch (RuntimeException $e) {
             throw new HttpException(422, $e->getMessage(), $e);
         }
 
-        return response()->json([
-            'auth_url' => $authUrl,
+        $request->session()->put('shopee_oauth', [
+            'state' => $state,
+            'owner' => $request->user()->getAuthIdentifier(),
+            'expires' => now()->addMinutes(10)->timestamp,
         ]);
+
+        return response()->json(['auth_url' => $authUrl])->header('Cache-Control', 'no-store');
     }
 
     public function callback(Request $request): RedirectResponse
@@ -83,6 +91,16 @@ class ShopeeAuthController extends Controller
         if ($code === '' || $shopId <= 0) {
             return redirect()->away($frontendUrl.'/settings?shopee=error&reason=missing_params');
         }
+
+        $pending = $request->session()->get('shopee_oauth');
+        $state = $request->query('state');
+        if (! is_array($pending) || ! is_string($state)
+            || $request->user('web')?->getAuthIdentifier() !== $pending['owner']
+            || $pending['expires'] <= now()->timestamp || ! hash_equals($pending['state'], $state)
+            || ! Cache::add('shopee_oauth_used:'.$state, true, now()->addMinutes(10))) {
+            return redirect()->away($frontendUrl.'/settings?shopee=error&reason=invalid_state');
+        }
+        $request->session()->forget('shopee_oauth');
 
         try {
             $tokenData = $this->shopeeClient->exchangeCodeForToken($code, $shopId);

@@ -3,7 +3,9 @@
 namespace Tests\Feature;
 
 use App\Jobs\ProcessShopeeWebhookJob;
+use App\Jobs\RefreshShopeeTokenJob;
 use App\Models\FeeDriftAlert;
+use App\Models\OperationalExpense;
 use App\Models\Order;
 use App\Models\OrderFinancial;
 use App\Models\OrderItem;
@@ -13,6 +15,11 @@ use App\Models\ShopeeShop;
 use App\Models\ShopFeeConfig;
 use App\Models\User;
 use App\Models\WebhookEvent;
+use App\Services\Analytics\FeeDriftDetectorService;
+use App\Services\Analytics\SalesAnalyticsService;
+use App\Services\Shopee\ShopeeClient;
+use App\Services\Shopee\ShopeeSyncService;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpClientRequest;
 use Illuminate\Support\Facades\Http;
@@ -23,6 +30,64 @@ use Tests\TestCase;
 class ShopeeDashboardApiTest extends TestCase
 {
     use RefreshDatabase;
+
+    private function startShopeeAuthorization(User $user): string
+    {
+        $url = $this->actingAs($user)->getJson('/api/shopee/auth-url')->assertOk()->json('auth_url');
+        parse_str(parse_url($url, PHP_URL_QUERY), $parameters);
+        parse_str(parse_url($parameters['redirect'], PHP_URL_QUERY), $callback);
+        $this->assertNotEmpty($callback['state']);
+
+        return $callback['state'];
+    }
+
+    public function test_order_dates_and_expenses_match_daily_reporting_in_jakarta(): void
+    {
+        $shop = ShopeeShop::query()->firstOrFail();
+        $day = Carbon::parse('2030-01-08 01:30', 'Asia/Jakarta');
+        $order = app(ShopeeSyncService::class)->upsertOrderFromDetail($shop, [
+            'order_sn' => 'TEST-JAKARTA',
+            'create_time' => $day->timestamp,
+            'pay_time' => $day->timestamp,
+            'order_status' => 'READY_TO_SHIP',
+        ]);
+        $this->assertEquals($day->timestamp, $order->order_created_at->timestamp);
+        $this->assertEquals($day->timestamp, $order->order_paid_at->timestamp);
+
+        $old = $day->copy()->utc()->toDateTimeString();
+        $order->update(['order_created_at' => $old]);
+        $repair = require database_path('migrations/2026_12_08_000014_correct_shopee_order_times.php');
+        $repair->up();
+        $repair->up();
+        $this->assertEquals($day->timestamp, $order->fresh()->order_created_at->timestamp);
+
+        $analytics = app(SalesAnalyticsService::class);
+        $this->assertSame(1, $analytics->summary($shop, $day, $day)['total_orders']);
+        $nextDay = $day->copy()->addDay();
+        OperationalExpense::create([
+            'shopee_shop_id' => $shop->id, 'expense_date' => $nextDay->toDateString(),
+            'category' => 'Utilitas', 'amount' => 25000,
+        ]);
+        $point = $analytics->salesTrend($shop, 'day', $nextDay, $nextDay)[0];
+        $this->assertSame(0, $point['orders_count']);
+        $this->assertSame(-25000.0, $point['net_profit']);
+        $this->assertSame($analytics->summary($shop, $nextDay, $nextDay)['net_profit'], $point['net_profit']);
+    }
+
+    public function test_refresh_failure_is_logged_and_propagated_to_the_queue(): void
+    {
+        $shop = ShopeeShop::query()->firstOrFail();
+        $shop->update(['status' => 'connected', 'refresh_token' => 'test']);
+        config(['shopee.partner_id' => 123, 'shopee.partner_key' => 'test']);
+        Http::fake(['*' => Http::response(['message' => 'temporary failure'], 503)]);
+        try {
+            (new RefreshShopeeTokenJob($shop->id))->handle(app(ShopeeClient::class));
+            $this->fail('Expected the queue to receive a refresh failure.');
+        } catch (\RuntimeException $error) {
+            $this->assertStringContainsString('503', $error->getMessage());
+            $this->assertDatabaseHas('sync_logs', ['shopee_shop_id' => $shop->id, 'sync_type' => 'token_refresh', 'status' => 'failed']);
+        }
+    }
 
     protected function setUp(): void
     {
@@ -448,7 +513,11 @@ class ShopeeDashboardApiTest extends TestCase
         ]);
 
         // OAuth callback automatically creates shop, default fee config, and syncs NORMAL + UNLIST products
-        $callbackRes = $this->get('/api/shopee/callback?code=authcode123&shop_id=555666');
+        $state = $this->startShopeeAuthorization($user);
+        $callback = '/api/shopee/callback?code=authcode123&shop_id=555666&state='.$state;
+        $this->get('/api/shopee/callback?code=invalid&shop_id=555666')->assertRedirectContains('reason=invalid_state');
+        $callbackRes = $this->get($callback);
+        $this->get($callback)->assertRedirectContains('reason=invalid_state');
         $callbackRes->assertRedirect('http://localhost:5173/settings?shopee=connected&synced_products=2');
 
         $connectedShop = ShopeeShop::query()->where('shop_id', 555666)->firstOrFail();
@@ -772,16 +841,28 @@ class ShopeeDashboardApiTest extends TestCase
             '*/api/v2/logistics/create_shipping_document*' => Http::response(['response' => ['result_list' => []]]),
             '*/api/v2/logistics/get_shipping_document_result*' => Http::sequence()
                 ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'PROCESSING']]]])
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'PROCESSING']]]])
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'PROCESSING']]]])
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'PROCESSING']]]])
+                ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'READY']]]])
                 ->push(['response' => ['result_list' => [['order_sn' => '261206LIVEAWB1', 'status' => 'READY']]]]),
-            '*/api/v2/logistics/download_shipping_document*' => Http::response('%PDF-1.4 LIVE SHOPEE AWB BYTES %%EOF', 200, ['Content-Type' => 'application/pdf']),
+            '*/api/v2/logistics/download_shipping_document*' => Http::sequence()
+                ->push(['error' => 'document_not_ready'])
+                ->push('%PDF-1.4 LIVE SHOPEE AWB BYTES %%EOF', 200, ['Content-Type' => 'application/pdf']),
         ]);
 
+        $liveOrder->update(['internal_fulfillment_status' => 'UNPROCESSED']);
+        $this->actingAs($user)->getJson("/api/orders/{$liveOrder->id}/shipping-label")->assertUnprocessable();
+        Http::assertNotSent(fn (HttpClientRequest $request) => str_contains($request->url(), '/download_shipping_document'));
+        $this->assertSame('UNPROCESSED', $liveOrder->fresh()->internal_fulfillment_status);
+        $this->getJson("/api/orders/{$liveOrder->id}/shipping-label")->assertUnprocessable();
+        $this->assertSame('UNPROCESSED', $liveOrder->fresh()->internal_fulfillment_status);
         $livePdfRes = $this->actingAs($user)
             ->get("/api/orders/{$liveOrder->id}/shipping-label")
             ->assertOk()
             ->assertHeader('Content-Type', 'application/pdf');
         $this->assertSame('%PDF-1.4 LIVE SHOPEE AWB BYTES %%EOF', $livePdfRes->getContent());
-        $this->assertSame('PACKED', $liveOrder->fresh()->internal_fulfillment_status);
+        $this->assertSame('LABEL_PRINTED', $liveOrder->fresh()->internal_fulfillment_status);
     }
 
     public function test_connected_ship_handles_pickup_dropoff_tracking_and_syncs_internal_handed_over(): void
@@ -913,7 +994,7 @@ class ShopeeDashboardApiTest extends TestCase
         });
 
         // When Shopee updates order_status to PROCESSED from Seller Centre, UNPROCESSED becomes PACKED
-        $syncService = app(\App\Services\Shopee\ShopeeSyncService::class);
+        $syncService = app(ShopeeSyncService::class);
         $externalProcessed = $syncService->upsertOrderFromDetail($connectedShop, [
             'order_sn' => '261206EXTPROC1',
             'order_status' => 'PROCESSED',
@@ -1110,7 +1191,8 @@ class ShopeeDashboardApiTest extends TestCase
             ], 400),
         ]);
 
-        $this->get('/api/shopee/callback?code=expired_code&shop_id=555666')
+        $state = $this->startShopeeAuthorization($user);
+        $this->get('/api/shopee/callback?code=expired_code&shop_id=555666&state='.$state)
             ->assertRedirect('http://localhost:5173/settings?shopee=error&reason=token_exchange_failed');
 
         // Webhook logs in /api/shopee/status are scoped strictly to the active shop's shop_id
@@ -1213,9 +1295,9 @@ class ShopeeDashboardApiTest extends TestCase
         ]);
 
         (new ProcessShopeeWebhookJob($trackingEvent->id))->handle(
-            app(\App\Services\Shopee\ShopeeClient::class),
-            app(\App\Services\Shopee\ShopeeSyncService::class),
-            app(\App\Services\Analytics\FeeDriftDetectorService::class),
+            app(ShopeeClient::class),
+            app(ShopeeSyncService::class),
+            app(FeeDriftDetectorService::class),
         );
 
         $syncedOrder = Order::query()->where('shopee_order_sn', '261207TRACK01')->firstOrFail();
@@ -1236,9 +1318,9 @@ class ShopeeDashboardApiTest extends TestCase
         ]);
 
         (new ProcessShopeeWebhookJob($revokeEvent->id))->handle(
-            app(\App\Services\Shopee\ShopeeClient::class),
-            app(\App\Services\Shopee\ShopeeSyncService::class),
-            app(\App\Services\Analytics\FeeDriftDetectorService::class),
+            app(ShopeeClient::class),
+            app(ShopeeSyncService::class),
+            app(FeeDriftDetectorService::class),
         );
 
         $this->assertSame('disconnected', $connectedShop->fresh()->status);
@@ -1386,7 +1468,7 @@ class ShopeeDashboardApiTest extends TestCase
         ]);
 
         // 1. Order arrives via webhook BEFORE syncProducts imports item 991001
-        $syncService = app(\App\Services\Shopee\ShopeeSyncService::class);
+        $syncService = app(ShopeeSyncService::class);
         $order = $syncService->upsertOrderFromDetail($connectedShop, [
             'order_sn' => '261207NEWITEM01',
             'order_status' => 'READY_TO_SHIP',

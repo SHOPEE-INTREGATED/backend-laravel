@@ -128,7 +128,7 @@ class OrderController extends Controller
             ]);
         }
 
-        // Local fallback when Shopee is not connected yet
+        abort_unless($shop->status === 'demo', 422, 'Hubungkan kembali toko Shopee untuk memproses pengiriman.');
         $order->update([
             'order_status' => 'PROCESSED',
             'internal_fulfillment_status' => 'PACKED',
@@ -153,6 +153,7 @@ class OrderController extends Controller
         $shop = $order->shopeeShop;
 
         if ($shop->status !== 'connected') {
+            abort_unless($shop->status === 'demo', 422, 'Hubungkan kembali toko Shopee untuk mencetak resi resmi.');
             $pdfBytes = LocalShippingLabelPdf::render($order);
             if ($order->internal_fulfillment_status === 'UNPROCESSED') {
                 $order->update(['internal_fulfillment_status' => 'LABEL_PRINTED']);
@@ -225,13 +226,13 @@ class OrderController extends Controller
     {
         for ($attempt = 0; $attempt < 3; $attempt++) {
             $statusRes = $this->shopeeClient->getShippingDocumentJobStatus($shop, $orderList);
-            $docStatus = strtoupper((string) ($statusRes['result_list'][0]['status'] ?? 'READY'));
+            $docStatus = strtoupper((string) ($statusRes['result_list'][0]['status'] ?? ''));
 
             if ($docStatus === 'FAILED') {
                 throw new RuntimeException('Shopee gagal membuat dokumen resi PDF untuk pesanan ini.');
             }
 
-            if ($docStatus !== 'PROCESSING') {
+            if ($docStatus === 'READY') {
                 return;
             }
 
@@ -239,6 +240,8 @@ class OrderController extends Controller
                 usleep(300000);
             }
         }
+
+        throw new RuntimeException('Dokumen resi Shopee belum siap. Coba cetak kembali sebentar lagi.');
     }
 
     /**

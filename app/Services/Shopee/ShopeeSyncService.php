@@ -240,8 +240,8 @@ class ShopeeSyncService
                     'shipping_carrier' => $orderData['shipping_carrier'] ?? null,
                     'tracking_number' => $trackingNo !== '' ? $trackingNo : $existingOrder?->tracking_number,
                     'total_amount' => (float) ($orderData['total_amount'] ?? 0),
-                    'order_created_at' => isset($orderData['create_time']) ? Carbon::createFromTimestamp((int) $orderData['create_time']) : now(),
-                    'order_paid_at' => ! empty($orderData['pay_time']) ? Carbon::createFromTimestamp((int) $orderData['pay_time']) : null,
+                    'order_created_at' => isset($orderData['create_time']) ? Carbon::createFromTimestamp((int) $orderData['create_time'], config('app.timezone')) : now(),
+                    'order_paid_at' => ! empty($orderData['pay_time']) ? Carbon::createFromTimestamp((int) $orderData['pay_time'], config('app.timezone')) : null,
                     'completed_at' => $status === 'COMPLETED' ? ($existingOrder?->completed_at ?? now()) : null,
                     'raw_payload' => $orderData,
                 ]
