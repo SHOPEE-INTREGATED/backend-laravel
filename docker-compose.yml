@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gesi-fresh-shopee-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: db_gesi_fresh_shopee
+      POSTGRES_USER: gesi_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Isi DB_PASSWORD pada file .env lalu jalankan docker compose up -d}
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - gesi_fresh_shopee_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gesi_admin -d db_gesi_fresh_shopee"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  gesi_fresh_shopee_pgdata:
